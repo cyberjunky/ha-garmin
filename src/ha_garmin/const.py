@@ -35,6 +35,8 @@ ADAPTIVE_TRAINING_PLAN_URL = (
 HRV_URL = f"{GARMIN_CONNECT_API}/hrv-service/hrv"
 SLEEP_URL = f"{GARMIN_CONNECT_API}/sleep-service/sleep/dailySleepData"
 DAILY_HEART_RATE_URL = f"{GARMIN_CONNECT_API}/wellness-service/wellness/dailyHeartRate"
+# Move IQ: walks, runs, rides... the watch detects without an activity started
+DAILY_EVENTS_URL = f"{GARMIN_CONNECT_API}/wellness-service/wellness/dailyEvents"
 HYDRATION_URL = f"{GARMIN_CONNECT_API}/usersummary-service/usersummary/hydration/daily"
 HYDRATION_LOG_URL = (
     f"{GARMIN_CONNECT_API}/usersummary-service/usersummary/hydration/log"

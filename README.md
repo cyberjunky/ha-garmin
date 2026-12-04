@@ -143,6 +143,7 @@ Optimized methods that group related API calls for Home Assistant coordinators:
 | `fetch_blood_pressure_data()` | 1 | Blood pressure measurements |
 | `fetch_menstrual_data()` | 2 | Menstrual cycle data |
 | `fetch_nutrition_data()` | 1 | Nutrition log: consumed macros, goals, per-meal breakdown |
+| `fetch_move_iq_data()` | 1–7 | Move IQ events (walks, runs, rides... the watch detects on its own) of the last 7 days, newest first, with totals for today and the 7 days, per activity type; days before today at most hourly |
 
 ## Write / Action Methods
 
@@ -193,6 +194,7 @@ The method automatically fetches the correct meal slot ID and time for the day. 
 | `get_daily_steps()` | Steps for date range |
 | `get_daily_heart_rate(date)` | A day's heart rate: resting/min/max and the samples (`[UTC epoch ms, bpm]`, about every 2 minutes) |
 | `get_latest_heart_rate()` | Newest heart rate sample and its UTC time (yesterday's last right after midnight); only as recent as the last watch sync |
+| `get_move_iq_events(date)` | A day's Move IQ events: type, start/end (GMT and local) and duration in minutes. Not saved activities: Garmin Connect shows them only in the day's timeline |
 | `get_body_composition()` | Latest weigh-in: weight, BMI, body fat |
 | `get_fitness_age()` | Fitness age metrics |
 | `get_hydration_data()` | Daily hydration |
@@ -247,6 +249,7 @@ The library automatically adds computed fields for convenience:
 - **Skin temperature**: `avgSkinTempDeviationC` is the nightly change from your baseline, not an absolute temperature
 - **Sleep stress**: `sleepStress` is the overnight series as `[{time, value}]` with UTC datetimes; samples Garmin could not measure are dropped
 - **Metabolic age**: Garmin sometimes stores `metabolicAge` as milliseconds (e.g. after a FIT upload); it is converted to years, and a value that still can't be an age is returned as `None`
+- **Move IQ**: events keep `activityType` (lower case), `activitySubType`, `startTime`/`endTime` (UTC datetimes) and `durationMinutes` (from the times when Garmin omits it); ids and local times are dropped
 
 ## Community
 
