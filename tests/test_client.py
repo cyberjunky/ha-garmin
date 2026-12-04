@@ -4239,3 +4239,110 @@ async def test_401_passes_the_rejected_token_to_refresh() -> None:
     ):
         await client._request("GET", f"{GARMIN_CONNECT_API}/test")
     refresh.assert_awaited_once_with(rejected_token="tok_1")
+
+
+def _move_iq_event(day: str, start: str, end: str, duration: object, kind: str):
+    """A dailyEvents entry as Garmin returns it (ids are made up)."""
+    return {
+        "userProfilePk": 1,
+        "deviceId": 2,
+        "calendarDate": day,
+        "startTimestampGMT": f"{day}T{start}:00.0",
+        "endTimestampGMT": f"{day}T{end}:00.0",
+        "duration": duration,
+        "activityType": kind,
+        "activitySubType": None,
+        "startTimestampLocal": f"{day}T{start}:00.0",
+        "endTimestampLocal": f"{day}T{end}:00.0",
+    }
+
+
+class TestMoveIQ:
+    """Move IQ events: per-day fetch, trimmed events and totals."""
+
+    async def test_get_move_iq_events_queries_the_day(self):
+        client = GarminClient(_make_auth())
+        with patch.object(client, "_request", new_callable=AsyncMock) as request:
+            request.return_value = {"unexpected": "shape"}
+            assert await client.get_move_iq_events(date(2026, 12, 3)) == []
+        request.assert_awaited_once_with(
+            "GET",
+            f"{GARMIN_CONNECT_API}/wellness-service/wellness/dailyEvents",
+            params={"calendarDate": "2026-12-03"},
+        )
+
+    async def test_fetch_move_iq_data_trims_and_totals(self):
+        client = GarminClient(_make_auth())
+        days = {
+            date(2026, 12, 3): [
+                _move_iq_event("2026-12-03", "06:43", "07:05", 22, "cycling"),
+                _move_iq_event("2026-12-03", "18:25", "18:42", None, "cycling"),
+                _move_iq_event("2026-12-03", "12:00", "12:31", 31, "walking"),
+                {"calendarDate": "2026-12-03", "activityType": "walking"},
+            ],
+            date(2026, 11, 30): [
+                _move_iq_event("2026-11-30", "08:00", "08:40", 40, "RUNNING"),
+            ],
+        }
+        client.get_move_iq_events = AsyncMock(side_effect=lambda day: days.get(day, []))
+
+        data = await client.fetch_move_iq_data(date(2026, 12, 3))
+
+        assert client.get_move_iq_events.await_count == 7
+        assert [e["startTime"].hour for e in data["moveIqEvents"]] == [18, 12, 6, 8]
+        assert data["lastMoveIqEvent"] == {
+            "calendarDate": "2026-12-03",
+            "activityType": "cycling",
+            "activitySubType": None,
+            "startTime": datetime(2026, 12, 3, 18, 25, tzinfo=UTC),
+            "endTime": datetime(2026, 12, 3, 18, 42, tzinfo=UTC),
+            "durationMinutes": 17,  # derived from the times when duration is missing
+        }
+        assert data["moveIqToday"] == {
+            "count": 3,
+            "minutes": 70,
+            "byType": {
+                "cycling": {"count": 2, "minutes": 39},
+                "walking": {"count": 1, "minutes": 31},
+            },
+        }
+        assert data["moveIqLast7Days"]["count"] == 4
+        assert data["moveIqLast7Days"]["minutes"] == 110
+        assert data["moveIqLast7Days"]["byType"]["running"] == {
+            "count": 1,
+            "minutes": 40,
+        }
+
+    async def test_fetch_move_iq_data_without_events(self):
+        client = GarminClient(_make_auth())
+        client.get_move_iq_events = AsyncMock(return_value=[])
+        data = await client.fetch_move_iq_data(date(2026, 12, 3))
+        assert data == {
+            "moveIqEvents": [],
+            "lastMoveIqEvent": {},
+            "moveIqToday": {"count": 0, "minutes": 0, "byType": {}},
+            "moveIqLast7Days": {"count": 0, "minutes": 0, "byType": {}},
+        }
+
+    async def test_past_days_fetched_once_an_hour(self):
+        client = GarminClient(_make_auth())
+        client.get_move_iq_events = AsyncMock(return_value=[])
+        await client.fetch_move_iq_data(date(2026, 12, 3))
+        await client.fetch_move_iq_data(date(2026, 12, 3))
+        # 7 days on the first poll, only today on the second.
+        assert client.get_move_iq_events.await_count == 8
+        assert client.get_move_iq_events.await_args_list[-1] == call(date(2026, 12, 3))
+
+        # A new day drops the cached day that left the window.
+        await client.fetch_move_iq_data(date(2026, 12, 4))
+        assert "move_iq_2026-11-27" not in client._slow_cache
+        assert "move_iq_2026-11-28" in client._slow_cache
+
+    async def test_fetch_move_iq_data_raises_on_error(self):
+        """A failed day is an error, not a day without events."""
+        client = GarminClient(_make_auth())
+        client.get_move_iq_events = AsyncMock(
+            side_effect=GarminAPIError("Request failed: 500", 500)
+        )
+        with pytest.raises(GarminAPIError):
+            await client.fetch_move_iq_data(date(2026, 12, 3))

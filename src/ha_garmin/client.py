@@ -29,6 +29,7 @@ from .const import (
     BODY_COMPOSITION_URL,
     CALENDAR_EVENTS_URL,
     CALENDAR_URL,
+    DAILY_EVENTS_URL,
     DAILY_HEART_RATE_URL,
     DAILY_STEPS_URL,
     DEFAULT_HEADERS,
@@ -763,6 +764,60 @@ _SLOW_CACHE_SECONDS = 3600
 
 # Without these the log omits dailyNutritionGoals.
 _NUTRITION_LOG_PARAMS = {"includeGoals": "true", "includeNutrition": "true"}
+
+
+# Move IQ events are fetched per calendar day; the window covers the last week.
+_MOVE_IQ_DAYS = 7
+_MOVE_IQ_CACHE_PREFIX = "move_iq_"
+
+
+def _parse_gmt(value: Any) -> datetime | None:
+    """Parse a Garmin GMT timestamp ("2026-12-03T06:43:00.0") as aware UTC."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _trim_move_iq_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Trim a dailyEvents entry to its type, times (UTC) and duration.
+
+    Returns None for an entry without a start time.
+    """
+    start = _parse_gmt(event.get("startTimestampGMT"))
+    if start is None:
+        return None
+    end = _parse_gmt(event.get("endTimestampGMT"))
+    duration = event.get("duration")  # minutes
+    if not isinstance(duration, (int, float)) or isinstance(duration, bool):
+        duration = round((end - start).total_seconds() / 60) if end else None
+    activity_type = event.get("activityType")
+    return {
+        "calendarDate": event.get("calendarDate") or start.date().isoformat(),
+        "activityType": (
+            activity_type.lower() if isinstance(activity_type, str) else "unknown"
+        ),
+        "activitySubType": event.get("activitySubType"),
+        "startTime": start,
+        "endTime": end,
+        "durationMinutes": duration,
+    }
+
+
+def _summarize_move_iq(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count and minutes of Move IQ events, in total and per activity type."""
+    by_type: dict[str, dict[str, int]] = {}
+    for event in events:
+        totals = by_type.setdefault(event["activityType"], {"count": 0, "minutes": 0})
+        totals["count"] += 1
+        totals["minutes"] += event["durationMinutes"] or 0
+    return {
+        "count": sum(t["count"] for t in by_type.values()),
+        "minutes": sum(t["minutes"] for t in by_type.values()),
+        "byType": dict(sorted(by_type.items())),
+    }
 
 
 def _seconds_to_minutes(seconds: int | float | None) -> int | None:
@@ -2204,6 +2259,20 @@ class GarminClient:
         params = {"date": target_date.isoformat()}
         data = await self._request("GET", url, params=params)
         return data if isinstance(data, dict) else {}
+
+    async def get_move_iq_events(
+        self, target_date: date | None = None
+    ) -> list[dict[str, Any]]:
+        """Get a day's Move IQ events: activities the watch detected on its own.
+
+        These are not saved activities; Garmin Connect shows them in the
+        day's timeline only.
+        """
+        if target_date is None:
+            target_date = self.today()
+        params = {"calendarDate": target_date.isoformat()}
+        data = await self._request("GET", DAILY_EVENTS_URL, params=params)
+        return data if isinstance(data, list) else []
 
     async def get_latest_heart_rate(self) -> dict[str, Any]:
         """The newest heart rate sample and when it was measured (UTC).
@@ -4119,3 +4188,54 @@ class GarminClient:
             return {}
 
         return _transform_nutrition_log(log)
+
+    async def fetch_move_iq_data(
+        self, target_date: date | None = None
+    ) -> dict[str, Any]:
+        """Fetch Move IQ events of the last 7 days, with today's and the week's totals.
+
+        API calls: get_move_iq_events for today on every poll, and for each of
+        the 6 days before at most once an hour (a late watch sync can still
+        add events to them).
+
+        Errors are raised rather than swallowed: a failed day would otherwise
+        read as a day without events and make the totals drop.
+        """
+        if target_date is None:
+            target_date = self.today()
+
+        oldest = target_date - timedelta(days=_MOVE_IQ_DAYS - 1)
+        for key in [
+            k
+            for k in self._slow_cache
+            if k.startswith(_MOVE_IQ_CACHE_PREFIX)
+            and k < f"{_MOVE_IQ_CACHE_PREFIX}{oldest.isoformat()}"
+        ]:
+            del self._slow_cache[key]
+
+        events: list[dict[str, Any]] = []
+        for offset in range(_MOVE_IQ_DAYS):
+            day = target_date - timedelta(days=offset)
+            key = f"{_MOVE_IQ_CACHE_PREFIX}{day.isoformat()}"
+            cached = self._slow_cache.get(key)
+            if offset and cached and time.monotonic() - cached[0] < _SLOW_CACHE_SECONDS:
+                raw = cached[1]
+            else:
+                raw = await self.get_move_iq_events(day)
+                self._slow_cache[key] = (time.monotonic(), raw)
+            events.extend(
+                trimmed
+                for item in raw
+                if isinstance(item, dict) and (trimmed := _trim_move_iq_event(item))
+            )
+
+        events.sort(key=lambda e: e["startTime"], reverse=True)
+        today = target_date.isoformat()
+        return {
+            "moveIqEvents": events,
+            "lastMoveIqEvent": events[0] if events else {},
+            "moveIqToday": _summarize_move_iq(
+                [e for e in events if e["calendarDate"] == today]
+            ),
+            "moveIqLast7Days": _summarize_move_iq(events),
+        }
