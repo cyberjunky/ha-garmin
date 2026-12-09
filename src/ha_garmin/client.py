@@ -1348,6 +1348,7 @@ class GarminClient:
         url: str,
         params: dict[str, Any] | None = None,
         _retry_count: int = 0,
+        ok_statuses: tuple[int, ...] = (200,),
     ) -> dict[str, Any] | list[Any]:
         """Make authenticated API request.
 
@@ -1357,6 +1358,10 @@ class GarminClient:
         Retries up to 3 times for:
         - 429 (Too Many Requests) - rate limited
         - 5xx (Server errors) - temporary Garmin issues
+
+        ok_statuses lists the statuses whose body is returned. A status
+        other than 200 in it (207 from the solar endpoint) returns an empty
+        dict when its body isn't JSON.
         """
         MAX_RETRIES = 3
         RETRY_DELAYS = [1, 2, 4]
@@ -1389,14 +1394,14 @@ class GarminClient:
                     raise self._session_expired_error()
                 headers = self._auth.get_api_headers()
                 response = await _do_request()
-                if response.status_code not in (200, 204, 404):
+                if response.status_code in (204, 404):
+                    return {}
+                if response.status_code not in ok_statuses:
                     raise GarminAPIError(
                         f"Request failed after refresh: {response.status_code}",
                         response.status_code,
                     )
-                if response.status_code in (204, 404):
-                    return {}
-                return response.json()
+                return self._read_json(response, url)
 
             elif response.status_code == 204:
                 _LOGGER.debug("API %s returned 204 No Content", url)
@@ -1418,7 +1423,11 @@ class GarminClient:
                     )
                     await asyncio.sleep(delay)
                     return await self._request(
-                        method, url, params, _retry_count=_retry_count + 1
+                        method,
+                        url,
+                        params,
+                        _retry_count=_retry_count + 1,
+                        ok_statuses=ok_statuses,
                     )
                 raise GarminRateLimitError(f"Rate limited after {MAX_RETRIES} retries")
 
@@ -1435,14 +1444,18 @@ class GarminClient:
                     )
                     await asyncio.sleep(delay)
                     return await self._request(
-                        method, url, params, _retry_count=_retry_count + 1
+                        method,
+                        url,
+                        params,
+                        _retry_count=_retry_count + 1,
+                        ok_statuses=ok_statuses,
                     )
                 raise GarminAPIError(
                     f"Server error {response.status_code} after {MAX_RETRIES} retries",
                     response.status_code,
                 )
 
-            elif response.status_code != 200:
+            elif response.status_code not in ok_statuses:
                 _LOGGER.debug(
                     "API %s returned %d",
                     url,
@@ -1453,7 +1466,7 @@ class GarminClient:
                     response.status_code,
                 )
 
-            result = response.json()
+            result = self._read_json(response, url)
             _LOGGER.debug("API response from %s: %s", url, str(result)[:5000])
             return result
 
@@ -1461,6 +1474,24 @@ class GarminClient:
             raise
         except ValueError as err:  # a 200 whose body isn't JSON
             raise GarminAPIError(f"Invalid response from {url}: {err}") from err
+
+    @staticmethod
+    def _read_json(response: HttpResponse, url: str) -> dict[str, Any] | list[Any]:
+        """Return the JSON body of a response whose status was accepted.
+
+        A 200 must carry JSON. Another accepted status (see ok_statuses in
+        _request) may come without a JSON body, which reads as no data.
+        """
+        try:
+            result: dict[str, Any] | list[Any] = response.json()
+        except ValueError:
+            if response.status_code == 200:
+                raise
+            _LOGGER.debug(
+                "API %s returned %d without a JSON body", url, response.status_code
+            )
+            return {}
+        return result
 
     async def _request_bytes(self, url: str) -> bytes:
         """Make authenticated GET request returning raw response bytes.
@@ -2021,6 +2052,10 @@ class GarminClient:
         Returns the deviceSolarInput dict with solarDailyDataDTOs containing
         solarInputReadings (solarUtilization %, activityTimeGainMs) per reading.
         Empty dict for devices without solar charging.
+
+        Garmin can answer this endpoint with 207 Multi-Status, so a 207 is
+        read like a 200: its deviceSolarInput when the body has one, else an
+        empty dict.
         """
         device_id = _validate_positive_int(device_id, "device_id")
         if target_date is None:
@@ -2029,14 +2064,7 @@ class GarminClient:
         day = target_date.isoformat()
         url = f"{DEVICE_SOLAR_URL}/{device_id}/{day}/{day}"
         params = {"singleDayView": "true"}
-        try:
-            data = await self._request("GET", url, params=params)
-        except GarminAPIError as err:
-            # Garmin answers 207 for devices without solar charging
-            if err.status_code != 207:
-                raise
-            _LOGGER.debug("Device %s has no solar data (207)", device_id)
-            return {}
+        data = await self._request("GET", url, params=params, ok_statuses=(200, 207))
         if isinstance(data, dict):
             solar_input = data.get("deviceSolarInput")
             if isinstance(solar_input, dict):

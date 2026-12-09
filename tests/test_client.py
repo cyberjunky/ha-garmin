@@ -1372,18 +1372,62 @@ class TestGarminClient:
 
         assert solar == {}
 
-    async def test_get_device_solar_data_207(self):
-        """Test get_device_solar_data returns empty dict on a 207 response."""
+    async def test_get_device_solar_data_207_with_body(self):
+        """Test get_device_solar_data reads the body of a 207 like a 200."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        payload = {
+            "deviceSolarInput": {
+                "solarDailyDataDTOs": [
+                    {"solarInputReadings": [{"solarUtilization": 42.5}]}
+                ],
+            }
+        }
+
+        with patch.object(
+            client._http, "request", new_callable=AsyncMock
+        ) as mock_request:
+            mock_request.return_value = _mock_response(payload, 207)
+            solar = await client.get_device_solar_data(123)
+
+        readings = solar["solarDailyDataDTOs"][0]["solarInputReadings"]
+        assert readings[0]["solarUtilization"] == 42.5
+
+    @pytest.mark.parametrize("body", [b"", b"<multistatus/>", b"[]", b"{}"])
+    async def test_get_device_solar_data_207_without_data(self, body):
+        """Test get_device_solar_data returns empty dict for a 207 with no data."""
         auth = _make_auth()
         client = GarminClient(auth)
 
         with patch.object(
             client._http, "request", new_callable=AsyncMock
         ) as mock_request:
-            mock_request.return_value = HttpResponse(status_code=207, content=b"")
+            mock_request.return_value = HttpResponse(status_code=207, content=body)
             solar = await client.get_device_solar_data(123)
 
         assert solar == {}
+
+    async def test_get_device_solar_data_207_after_refresh(self):
+        """Test get_device_solar_data accepts a 207 on the retry after a 401."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        payload = {"deviceSolarInput": {"solarDailyDataDTOs": []}}
+
+        with (
+            patch.object(auth, "refresh_session", AsyncMock(return_value=True)),
+            patch.object(
+                client._http, "request", new_callable=AsyncMock
+            ) as mock_request,
+        ):
+            mock_request.side_effect = [
+                _mock_response({}, 401),
+                _mock_response(payload, 207),
+            ]
+            solar = await client.get_device_solar_data(123)
+
+        assert solar == {"solarDailyDataDTOs": []}
 
     async def test_get_device_solar_data_other_error_raises(self):
         """Test get_device_solar_data still raises on other API errors."""
@@ -1398,6 +1442,49 @@ class TestGarminClient:
                 await client.get_device_solar_data(123)
 
         assert exc_info.value.status_code == 400
+
+    async def test_request_207_still_raises_elsewhere(self):
+        """Test a 207 stays an error for endpoints that don't accept it."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        with patch.object(
+            client._http, "request", new_callable=AsyncMock
+        ) as mock_request:
+            mock_request.return_value = _mock_response({}, 207)
+            with pytest.raises(GarminAPIError) as exc_info:
+                await client.get_devices()
+
+        assert exc_info.value.status_code == 207
+
+    async def test_fetch_gear_data_207_solar_logs_no_warning(self, caplog):
+        """Test fetch_gear_data stays quiet when the solar endpoint answers 207."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        profile = MagicMock()
+        profile.profile_id = 999
+        device = {"deviceId": 456, "productDisplayName": "Edge 1050"}
+
+        with (
+            patch.object(client, "get_gear_list", return_value=[]),
+            patch.object(client, "get_user_profile", return_value=profile),
+            patch.object(client, "get_gear_defaults", return_value=[]),
+            patch.object(client, "get_devices", return_value=[device]),
+            patch.object(client, "get_device_last_used", return_value={}),
+            patch.object(client, "get_device_alarms", return_value=[]),
+            patch.object(client, "get_sensors", return_value=[]),
+            patch.object(
+                client._http,
+                "request",
+                AsyncMock(return_value=HttpResponse(status_code=207, content=b"")),
+            ),
+            caplog.at_level("WARNING", logger="ha_garmin.client"),
+        ):
+            data = await client.fetch_gear_data()
+
+        assert data["solarIntensity"] == []
+        assert "get_device_solar_data" not in caplog.text
 
     async def test_download_activity_gpx(self):
         """Test download_activity returns raw bytes for export formats."""
