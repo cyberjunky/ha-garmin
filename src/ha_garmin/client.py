@@ -2029,7 +2029,14 @@ class GarminClient:
         day = target_date.isoformat()
         url = f"{DEVICE_SOLAR_URL}/{device_id}/{day}/{day}"
         params = {"singleDayView": "true"}
-        data = await self._request("GET", url, params=params)
+        try:
+            data = await self._request("GET", url, params=params)
+        except GarminAPIError as err:
+            # Garmin answers 207 for devices without solar charging
+            if err.status_code != 207:
+                raise
+            _LOGGER.debug("Device %s has no solar data (207)", device_id)
+            return {}
         if isinstance(data, dict):
             solar_input = data.get("deviceSolarInput")
             if isinstance(solar_input, dict):

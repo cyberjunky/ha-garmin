@@ -1372,6 +1372,33 @@ class TestGarminClient:
 
         assert solar == {}
 
+    async def test_get_device_solar_data_207(self):
+        """Test get_device_solar_data returns empty dict on a 207 response."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        with patch.object(
+            client._http, "request", new_callable=AsyncMock
+        ) as mock_request:
+            mock_request.return_value = HttpResponse(status_code=207, content=b"")
+            solar = await client.get_device_solar_data(123)
+
+        assert solar == {}
+
+    async def test_get_device_solar_data_other_error_raises(self):
+        """Test get_device_solar_data still raises on other API errors."""
+        auth = _make_auth()
+        client = GarminClient(auth)
+
+        with patch.object(
+            client._http, "request", new_callable=AsyncMock
+        ) as mock_request:
+            mock_request.return_value = HttpResponse(status_code=400, content=b"")
+            with pytest.raises(GarminAPIError) as exc_info:
+                await client.get_device_solar_data(123)
+
+        assert exc_info.value.status_code == 400
+
     async def test_download_activity_gpx(self):
         """Test download_activity returns raw bytes for export formats."""
         auth = _make_auth()
