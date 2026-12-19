@@ -2232,6 +2232,21 @@ class GarminClient:
             raise ValueError(f"target_date must be a date, got {target_date!r}")
         return await self._get_user_summary_raw(target_date)
 
+    async def get_sleep_data(self, target_date: date) -> dict[str, Any]:
+        """Get Garmin's sleep record for any date, as Garmin returns it.
+
+        The night that ends on that date: dailySleepDTO totals plus the
+        overnight series, e.g. Pulse Ox per minute
+        (wellnessEpochSPO2DataDTOList), heart rate (sleepHeartRate),
+        respiration (wellnessEpochRespirationDataDTOList), movement
+        (sleepMovement), sleep stages (sleepLevels), restless moments, stress,
+        Body Battery and HRV. One API call; the response is empty when there
+        is no sleep for that date.
+        """
+        if not isinstance(target_date, date):
+            raise ValueError(f"target_date must be a date, got {target_date!r}")
+        return await self._get_sleep_data_raw(target_date)
+
     async def _get_sleep_data_raw(
         self, target_date: date | None = None
     ) -> dict[str, Any]:

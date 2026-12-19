@@ -3873,6 +3873,37 @@ class TestGetDailySummary:
             await client.get_daily_summary("2026-10-29")
 
 
+class TestGetSleepData:
+    async def test_returns_sleep_record_for_the_given_date(self):
+        client = GarminClient(_make_auth())
+        record = {
+            "dailySleepDTO": {"calendarDate": "2026-10-29", "lowestSpO2Value": 88},
+            "wellnessEpochSPO2DataDTOList": [
+                {"epochTimestamp": "2026-10-29T05:00:00.0", "spo2Reading": 95}
+            ],
+        }
+        with patch.object(
+            client, "_get_sleep_data_raw", new_callable=AsyncMock, return_value=record
+        ) as raw:
+            result = await client.get_sleep_data(date(2026, 10, 29))
+        raw.assert_awaited_once_with(date(2026, 10, 29))
+        assert result == record
+
+    async def test_requests_the_given_date(self):
+        client = GarminClient(_make_auth())
+        with patch.object(
+            client, "_request", new_callable=AsyncMock, return_value={}
+        ) as request:
+            await client.get_sleep_data(date(2026, 10, 29))
+        request.assert_awaited_once()
+        assert request.await_args.kwargs["params"]["date"] == "2026-10-29"
+
+    async def test_rejects_a_non_date(self):
+        client = GarminClient(_make_auth())
+        with pytest.raises(ValueError, match="must be a date"):
+            await client.get_sleep_data("2026-10-29")
+
+
 class TestLatestHeartRate:
     """The newest heart rate sample, fetched again only after a watch sync."""
 
