@@ -1056,9 +1056,16 @@ async def test_di_exchange_transient_failure_is_not_auth_error(responses):
 
 
 @pytest.mark.parametrize(
-    ("status", "error"), [(503, GarminAPIError), (400, GarminAuthError)]
+    ("answer", "error"),
+    [
+        (_resp(503), GarminAPIError),
+        (_resp(429), GarminRateLimitError),
+        (GarminAPIError("Request failed: timeout"), GarminAPIError),
+        (_resp(400), GarminAuthError),
+    ],
+    ids=["5xx", "429", "unreachable", "refused"],
 )
-async def test_token_service_failure_submits_the_password_once(status, error):
+async def test_token_service_failure_submits_the_password_once(answer, error):
     """Every strategy and TLS fingerprint needs the same token service, so
     trying another one would only submit the password again."""
     auth = GarminAuth()
@@ -1067,7 +1074,7 @@ async def test_token_service_failure_submits_the_password_once(status, error):
     with (
         fake_login_sessions(*scripts) as made,
         patch("ha_garmin.auth.asyncio.sleep", AsyncMock()),
-        patch("ha_garmin.auth._http_post", AsyncMock(return_value=_resp(status))),
+        patch("ha_garmin.auth._http_post", AsyncMock(side_effect=[answer] * 60)),
         pytest.raises(GarminConnectError) as exc_info,
     ):
         await auth.login("u@x.com", "pw")

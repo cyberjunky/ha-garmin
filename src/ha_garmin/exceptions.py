@@ -45,6 +45,10 @@ class _LoginInterruptedError(GarminAPIError):
     """
 
 
+class _TokenServiceRateLimitError(GarminRateLimitError):
+    """The token service answered 429; stops the login like the error above."""
+
+
 class GarminConnectionError(GarminConnectError):
     """Garmin could not refresh the session for a transient reason.
 

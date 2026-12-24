@@ -40,11 +40,22 @@ from .exceptions import (
     GarminMFARequired,
     GarminRateLimitError,
     _LoginInterruptedError,
+    _TokenServiceRateLimitError,
 )
 from .http import HttpResponse, LoginSession, impersonated_request
 from .models import AuthResult
 
 _LOGGER = logging.getLogger(__name__)
+
+# What ends a login at once instead of moving on to the next strategy or TLS
+# fingerprint: refused credentials, a needed MFA code, or accepted credentials
+# while the token service, which every strategy needs, is failing.
+_LOGIN_STOPS = (
+    GarminAuthError,
+    GarminMFARequired,
+    _LoginInterruptedError,
+    _TokenServiceRateLimitError,
+)
 
 # Statuses the SSO answers with when it blocks a login attempt: 429, and the
 # non-standard 427 the widget embed page has been seen returning alongside
@@ -431,8 +442,8 @@ class GarminAuth:
         """Login using a cascading strategy chain.
 
         Tries each strategy in order.  Only GarminAuthError (bad credentials),
-        GarminMFARequired and a 5xx from the token service, which every
-        strategy needs, stop the chain immediately — all other failures
+        GarminMFARequired and a failing token service, which every strategy
+        needs, stop the chain immediately — all other failures
         (429 rate limits, transport errors, HTML challenges) fall through to
         the next strategy.
         """
@@ -475,7 +486,7 @@ class GarminAuth:
                     await self._clear_auth_state()
                     continue
                 return result
-            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
+            except _LOGIN_STOPS:
                 # Bad credentials, MFA needed, or the token service is down —
                 # stop immediately.
                 raise
@@ -535,7 +546,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_mobile_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
+            except _LOGIN_STOPS:
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -942,7 +953,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_portal_web_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
+            except _LOGIN_STOPS:
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -1247,26 +1258,32 @@ class GarminAuth:
         transient_status: int | None = None
 
         for client_id in DI_CLIENT_IDS:
-            r = await _http_post(
-                self._di_token_url,
-                headers=_native_headers(
-                    {
-                        "Authorization": _build_basic_auth(client_id),
-                        "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Cache-Control": "no-cache",
-                    }
-                ),
-                data={
-                    "client_id": client_id,
-                    "service_ticket": ticket,
-                    "grant_type": DI_GRANT_TYPE,
-                    "service_url": svc_url,
-                },
-                timeout=30,
-            )
+            try:
+                r = await _http_post(
+                    self._di_token_url,
+                    headers=_native_headers(
+                        {
+                            "Authorization": _build_basic_auth(client_id),
+                            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Cache-Control": "no-cache",
+                        }
+                    ),
+                    data={
+                        "client_id": client_id,
+                        "service_ticket": ticket,
+                        "grant_type": DI_GRANT_TYPE,
+                        "service_url": svc_url,
+                    },
+                    timeout=30,
+                )
+            except GarminAPIError as e:
+                raise _LoginInterruptedError(
+                    "Garmin accepted the login, but its token service could not "
+                    f"be reached ({e}); try again later"
+                ) from e
             if r.status_code == 429:
-                raise GarminRateLimitError("DI token exchange rate limited")
+                raise _TokenServiceRateLimitError("DI token exchange rate limited")
             if not r.ok:
                 # Log only the status: the error body from the token endpoint
                 # isn't needed to diagnose a failed exchange.
