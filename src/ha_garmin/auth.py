@@ -39,6 +39,7 @@ from .exceptions import (
     GarminConnectionError,
     GarminMFARequired,
     GarminRateLimitError,
+    _LoginInterruptedError,
 )
 from .http import HttpResponse, LoginSession, impersonated_request
 from .models import AuthResult
@@ -429,8 +430,9 @@ class GarminAuth:
     async def login(self, email: str, password: str) -> AuthResult:
         """Login using a cascading strategy chain.
 
-        Tries each strategy in order.  Only GarminAuthError (bad credentials)
-        and GarminMFARequired stop the chain immediately — all other failures
+        Tries each strategy in order.  Only GarminAuthError (bad credentials),
+        GarminMFARequired and a 5xx from the token service, which every
+        strategy needs, stop the chain immediately — all other failures
         (429 rate limits, transport errors, HTML challenges) fall through to
         the next strategy.
         """
@@ -473,8 +475,9 @@ class GarminAuth:
                     await self._clear_auth_state()
                     continue
                 return result
-            except (GarminAuthError, GarminMFARequired):
-                # Bad credentials or MFA needed — stop immediately.
+            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
+                # Bad credentials, MFA needed, or the token service is down —
+                # stop immediately.
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -532,7 +535,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_mobile_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired):
+            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -939,7 +942,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_portal_web_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired):
+            except (GarminAuthError, GarminMFARequired, _LoginInterruptedError):
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -1206,7 +1209,10 @@ class GarminAuth:
                 await self._exchange_service_ticket(ticket, service_url=svc_url)
                 return
 
-            if r.status_code >= 500:
+            # A 5xx is an outage, unless Garmin still names a responseStatus:
+            # that is a verdict on the code, whatever the HTTP status.
+            verdict = res.get("responseStatus", {}).get("type")
+            if not verdict and r.status_code >= 500:
                 failures.append(f"{mfa_url}: HTTP {r.status_code}")
                 continue
 
@@ -1236,8 +1242,8 @@ class GarminAuth:
         di_token = None
         di_refresh = None
         di_client_id = None
-        # A 5xx or an unusable 200 says nothing about the ticket, so it must not
-        # end as an auth error: login() would stop the strategy chain on it.
+        # A 5xx or an unusable 200 says nothing about the credentials, so it
+        # must not end as an auth error.
         transient_status: int | None = None
 
         for client_id in DI_CLIENT_IDS:
@@ -1287,8 +1293,9 @@ class GarminAuth:
 
         if not di_token:
             if transient_status is not None:
-                raise GarminAPIError(
-                    f"DI token exchange failed: HTTP {transient_status}",
+                raise _LoginInterruptedError(
+                    "Garmin accepted the login, but its token service did not "
+                    f"issue a token (HTTP {transient_status}); try again later",
                     status_code=transient_status,
                 )
             raise GarminAuthError("DI token exchange failed for all client IDs")
