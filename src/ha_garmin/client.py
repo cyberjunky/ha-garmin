@@ -2240,8 +2240,9 @@ class GarminClient:
         (wellnessEpochSPO2DataDTOList), heart rate (sleepHeartRate),
         respiration (wellnessEpochRespirationDataDTOList), movement
         (sleepMovement), sleep stages (sleepLevels), restless moments, stress,
-        Body Battery and HRV. One API call; the response is empty when there
-        is no sleep for that date.
+        Body Battery and HRV. One API call. Without sleep for that date Garmin
+        still returns a dailySleepDTO, with its totals set to None and most
+        series left out.
         """
         if not isinstance(target_date, date):
             raise ValueError(f"target_date must be a date, got {target_date!r}")
