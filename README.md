@@ -191,6 +191,7 @@ The method automatically fetches the correct meal slot ID and time for the day. 
 | `get_user_profile()` | User profile info |
 | `get_user_settings()` | Profile settings (`userData`, incl. VO2 Max running/cycling) |
 | `get_daily_summary(date)` | Garmin's full daily summary for any date (steps, calories, HR, stress, Body Battery, intensity minutes, respiration, floors) |
+| `get_sleep_data(date)` | Garmin's full sleep record for any date: totals plus the overnight series (Pulse Ox per minute, heart rate, respiration, movement, sleep stages, restless moments, stress, Body Battery, HRV) |
 | `get_daily_steps()` | Steps for date range |
 | `get_daily_heart_rate(date)` | A day's heart rate: resting/min/max and the samples (`[UTC epoch ms, bpm]`, about every 2 minutes) |
 | `get_latest_heart_rate()` | Newest heart rate sample and its UTC time (yesterday's last right after midnight); only as recent as the last watch sync |
