@@ -36,6 +36,19 @@ class GarminAPIError(GarminConnectError):
         self.status_code = status_code
 
 
+class _LoginInterruptedError(GarminAPIError):
+    """Garmin accepted the credentials, but its token service is failing.
+
+    Internal: it stops the login strategy chain like a GarminAuthError does.
+    Every strategy needs the same token service, so trying the others would
+    only submit the password again.
+    """
+
+
+class _TokenServiceRateLimitError(GarminRateLimitError):
+    """The token service answered 429; stops the login like the error above."""
+
+
 class GarminConnectionError(GarminConnectError):
     """Garmin could not refresh the session for a transient reason.
 

@@ -39,11 +39,23 @@ from .exceptions import (
     GarminConnectionError,
     GarminMFARequired,
     GarminRateLimitError,
+    _LoginInterruptedError,
+    _TokenServiceRateLimitError,
 )
 from .http import HttpResponse, LoginSession, impersonated_request
 from .models import AuthResult
 
 _LOGGER = logging.getLogger(__name__)
+
+# What ends a login at once instead of moving on to the next strategy or TLS
+# fingerprint: refused credentials, a needed MFA code, or accepted credentials
+# while the token service, which every strategy needs, is failing.
+_LOGIN_STOPS = (
+    GarminAuthError,
+    GarminMFARequired,
+    _LoginInterruptedError,
+    _TokenServiceRateLimitError,
+)
 
 # Statuses the SSO answers with when it blocks a login attempt: 429, and the
 # non-standard 427 the widget embed page has been seen returning alongside
@@ -429,8 +441,9 @@ class GarminAuth:
     async def login(self, email: str, password: str) -> AuthResult:
         """Login using a cascading strategy chain.
 
-        Tries each strategy in order.  Only GarminAuthError (bad credentials)
-        and GarminMFARequired stop the chain immediately — all other failures
+        Tries each strategy in order.  Only GarminAuthError (bad credentials),
+        GarminMFARequired and a failing token service, which every strategy
+        needs, stop the chain immediately — all other failures
         (429 rate limits, transport errors, HTML challenges) fall through to
         the next strategy.
         """
@@ -473,8 +486,9 @@ class GarminAuth:
                     await self._clear_auth_state()
                     continue
                 return result
-            except (GarminAuthError, GarminMFARequired):
-                # Bad credentials or MFA needed — stop immediately.
+            except _LOGIN_STOPS:
+                # Bad credentials, MFA needed, or the token service is down —
+                # stop immediately.
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -532,7 +546,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_mobile_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired):
+            except _LOGIN_STOPS:
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -939,7 +953,7 @@ class GarminAuth:
                     LoginSession(impersonate=imp),
                     lambda sess: self._do_portal_web_login(sess, email, password),
                 )
-            except (GarminAuthError, GarminMFARequired):
+            except _LOGIN_STOPS:
                 raise
             except GarminRateLimitError as e:
                 _LOGGER.debug(
@@ -1159,6 +1173,10 @@ class GarminAuth:
 
         failures: list[str] = []
         rate_limited_count = 0
+        # Set when an endpoint answered with a real verdict on the code. Without
+        # one, every failure was a network error, a block or a server error, so
+        # the code itself may be fine and must not be reported as wrong.
+        rejected = False
 
         for mfa_url, params, headers in mfa_endpoints:
             try:
@@ -1202,17 +1220,25 @@ class GarminAuth:
                 await self._exchange_service_ticket(ticket, service_url=svc_url)
                 return
 
-            # Non-success JSON response — could be auth failure. Record only
+            # A 5xx is an outage, unless Garmin still names a responseStatus:
+            # that is a verdict on the code, whatever the HTTP status.
+            verdict = res.get("responseStatus", {}).get("type")
+            if not verdict and r.status_code >= 500:
+                failures.append(f"{mfa_url}: HTTP {r.status_code}")
+                continue
+
+            # Non-success JSON response — the code was refused. Record only
             # the error status, never the raw body (may contain PII).
             status = res.get("error", {}).get("status-code", "unexpected response")
             failures.append(f"{mfa_url}: {status}")
+            rejected = True
 
         # All endpoints failed
-        if rate_limited_count == len(mfa_endpoints):
-            raise GarminRateLimitError(
-                f"MFA verification rate limited on all endpoints: {failures}"
-            )
-        raise GarminAuthError(f"MFA verification failed: {failures}")
+        if rejected:
+            raise GarminAuthError(f"MFA verification failed: {failures}")
+        if rate_limited_count:
+            raise GarminRateLimitError(f"MFA verification rate limited: {failures}")
+        raise GarminAPIError(f"MFA verification could not reach Garmin: {failures}")
 
     # ------------------------------------------------------------------ #
     #  DI TOKEN EXCHANGE                                                  #
@@ -1227,34 +1253,45 @@ class GarminAuth:
         di_token = None
         di_refresh = None
         di_client_id = None
+        # A 5xx or an unusable 200 says nothing about the credentials, so it
+        # must not end as an auth error.
+        transient_status: int | None = None
 
         for client_id in DI_CLIENT_IDS:
-            r = await _http_post(
-                self._di_token_url,
-                headers=_native_headers(
-                    {
-                        "Authorization": _build_basic_auth(client_id),
-                        "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Cache-Control": "no-cache",
-                    }
-                ),
-                data={
-                    "client_id": client_id,
-                    "service_ticket": ticket,
-                    "grant_type": DI_GRANT_TYPE,
-                    "service_url": svc_url,
-                },
-                timeout=30,
-            )
+            try:
+                r = await _http_post(
+                    self._di_token_url,
+                    headers=_native_headers(
+                        {
+                            "Authorization": _build_basic_auth(client_id),
+                            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Cache-Control": "no-cache",
+                        }
+                    ),
+                    data={
+                        "client_id": client_id,
+                        "service_ticket": ticket,
+                        "grant_type": DI_GRANT_TYPE,
+                        "service_url": svc_url,
+                    },
+                    timeout=30,
+                )
+            except GarminAPIError as e:
+                raise _LoginInterruptedError(
+                    "Garmin accepted the login, but its token service could not "
+                    f"be reached ({e}); try again later"
+                ) from e
             if r.status_code == 429:
-                raise GarminRateLimitError("DI token exchange rate limited")
+                raise _TokenServiceRateLimitError("DI token exchange rate limited")
             if not r.ok:
                 # Log only the status: the error body from the token endpoint
                 # isn't needed to diagnose a failed exchange.
                 _LOGGER.debug(
                     "DI exchange failed for %s: HTTP %s", client_id, r.status_code
                 )
+                if r.status_code >= 500:
+                    transient_status = r.status_code
                 continue
             try:
                 data = r.json()
@@ -1268,9 +1305,16 @@ class GarminAuth:
                     client_id,
                     _sanitize_exception_text(e),
                 )
+                transient_status = r.status_code
                 continue
 
         if not di_token:
+            if transient_status is not None:
+                raise _LoginInterruptedError(
+                    "Garmin accepted the login, but its token service did not "
+                    f"issue a token (HTTP {transient_status}); try again later",
+                    status_code=transient_status,
+                )
             raise GarminAuthError("DI token exchange failed for all client IDs")
 
         self.di_token = di_token
