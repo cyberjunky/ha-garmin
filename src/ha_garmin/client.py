@@ -2015,19 +2015,19 @@ class GarminClient:
     async def get_training_readiness(
         self, target_date: date | None = None
     ) -> dict[str, Any]:
-        """Get training readiness data."""
+        """Get the newest training readiness entry of a day.
+
+        Garmin adds an entry on every recalculation (overnight, after waking
+        up, after exercise); the newest is the one Garmin Connect shows.
+        """
         if target_date is None:
             target_date = self.today()
 
         url = f"{TRAINING_READINESS_URL}/{target_date.isoformat()}"
         data = await self._request("GET", url)
         if isinstance(data, list):
-            # Prefer the non-morning entry; fall back to first
-            regular = next(
-                (e for e in data if e.get("inputContext") != "AFTER_WAKEUP_RESET"),
-                None,
-            )
-            data = regular or (data[0] if data else {})
+            # ISO 8601 timestamps in UTC, so they sort as strings
+            data = max(data, key=lambda e: e.get("timestamp") or "", default={})
         return data if isinstance(data, dict) else {}
 
     async def get_training_status(

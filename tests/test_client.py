@@ -3987,6 +3987,47 @@ class TestGetDailySummary:
             await client.get_daily_summary("2026-10-29")
 
 
+class TestGetTrainingReadiness:
+    """A day can hold several entries; the newest one counts."""
+
+    WAKEUP = {
+        "timestamp": "2026-12-07T09:44:04.0",
+        "inputContext": "AFTER_WAKEUP_RESET",
+        "score": 73,
+        "sleepScore": 67,
+    }
+    OVERNIGHT = {
+        "timestamp": "2026-12-07T01:21:27.0",
+        "inputContext": "UPDATE_REALTIME_VARIABLES",
+        "score": 75,
+        "sleepScore": None,
+    }
+    POST_EXERCISE = {
+        "timestamp": "2026-12-07T14:41:28.0",
+        "inputContext": "AFTER_POST_EXERCISE_RESET",
+        "score": 60,
+        "sleepScore": 67,
+    }
+
+    @pytest.mark.parametrize(
+        ("entries", "expected"),
+        [
+            ([WAKEUP, OVERNIGHT], WAKEUP),
+            ([OVERNIGHT, WAKEUP], WAKEUP),
+            ([WAKEUP, POST_EXERCISE, OVERNIGHT], POST_EXERCISE),
+            ([WAKEUP], WAKEUP),
+            ([], {}),
+        ],
+    )
+    async def test_returns_the_newest_entry(self, entries, expected):
+        client = GarminClient(_make_auth())
+        with patch.object(
+            client, "_request", new_callable=AsyncMock, return_value=entries
+        ):
+            result = await client.get_training_readiness(date(2026, 12, 7))
+        assert result == expected
+
+
 class TestGetSleepData:
     async def test_returns_sleep_record_for_the_given_date(self):
         client = GarminClient(_make_auth())
