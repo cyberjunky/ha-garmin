@@ -249,7 +249,7 @@ The library automatically adds computed fields for convenience:
 - **Skin temperature**: `avgSkinTempDeviationC` is the nightly change from your baseline, not an absolute temperature
 - **Sleep stress**: `sleepStress` is the overnight series as `[{time, value}]` with UTC datetimes; samples Garmin could not measure are dropped
 - **Metabolic age**: Garmin sometimes stores `metabolicAge` as milliseconds (e.g. after a FIT upload); it is converted to years, and a value that still can't be an age is returned as `None`
-- **Move IQ**: events keep `activityType` (lower case), `activitySubType`, `startTime`/`endTime` (UTC datetimes) and `durationMinutes` (from the times when Garmin omits it); ids and local times are dropped
+- **Move IQ**: events keep `calendarDate` (a `date`), `activityType` (lower case), `activitySubType`, `startTime`/`endTime` (UTC datetimes) and `durationMinutes` (from the times when Garmin omits it); ids and local times are dropped
 
 ## Community
 

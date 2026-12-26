@@ -4291,7 +4291,7 @@ class TestMoveIQ:
         assert client.get_move_iq_events.await_count == 7
         assert [e["startTime"].hour for e in data["moveIqEvents"]] == [18, 12, 6, 8]
         assert data["lastMoveIqEvent"] == {
-            "calendarDate": "2026-12-03",
+            "calendarDate": date(2026, 12, 3),
             "activityType": "cycling",
             "activitySubType": None,
             "startTime": datetime(2026, 12, 3, 18, 25, tzinfo=UTC),

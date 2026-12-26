@@ -793,9 +793,12 @@ def _trim_move_iq_event(event: dict[str, Any]) -> dict[str, Any] | None:
     duration = event.get("duration")  # minutes
     if not isinstance(duration, (int, float)) or isinstance(duration, bool):
         duration = round((end - start).total_seconds() / 60) if end else None
+    calendar_date = event.get("calendarDate")
     activity_type = event.get("activityType")
     return {
-        "calendarDate": event.get("calendarDate") or start.date().isoformat(),
+        "calendarDate": (
+            date.fromisoformat(calendar_date) if calendar_date else start.date()
+        ),
         "activityType": (
             activity_type.lower() if isinstance(activity_type, str) else "unknown"
         ),
@@ -4230,12 +4233,11 @@ class GarminClient:
             )
 
         events.sort(key=lambda e: e["startTime"], reverse=True)
-        today = target_date.isoformat()
         return {
             "moveIqEvents": events,
             "lastMoveIqEvent": events[0] if events else {},
             "moveIqToday": _summarize_move_iq(
-                [e for e in events if e["calendarDate"] == today]
+                [e for e in events if e["calendarDate"] == target_date]
             ),
             "moveIqLast7Days": _summarize_move_iq(events),
         }
