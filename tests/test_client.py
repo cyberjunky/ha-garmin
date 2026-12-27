@@ -1663,6 +1663,39 @@ class TestGarminClient:
                 {"startGMT": 1775945160000, "value": 22.0},
                 {"startGMT": None, "value": 5.0},
             ],
+            "sleepLevels": [
+                {
+                    "startGMT": "2026-04-11T20:10:00.0",
+                    "endGMT": "2026-04-11T20:40:00.0",
+                    "activityLevel": 0.0,
+                },
+                {
+                    "startGMT": "2026-04-11T20:00:00.0",
+                    "endGMT": "2026-04-11T20:10:00.0",
+                    "activityLevel": 1.0,
+                },
+                {
+                    "startGMT": "2026-04-11T20:40:00.0",
+                    "endGMT": "2026-04-11T21:00:00.0",
+                    "activityLevel": 2.0,
+                },
+                {
+                    "startGMT": "2026-04-11T21:00:00.0",
+                    "endGMT": "2026-04-11T21:05:00.0",
+                    "activityLevel": 3.0,
+                },
+                {
+                    "startGMT": "2026-04-11T21:05:00.0",
+                    "endGMT": "2026-04-11T21:10:00.0",
+                    "activityLevel": 9.0,
+                },
+                {"startGMT": None, "endGMT": None, "activityLevel": 1.0},
+                {
+                    "startGMT": "2026-04-11T21:10:00.0",
+                    "endGMT": "2026-04-11T21:20:00.0",
+                },
+                "bad",
+            ],
             "skinTempDataExists": True,
             "avgSkinTempDeviationC": 0.2,
             "avgSkinTempDeviationF": 0.3,
@@ -1717,6 +1750,20 @@ class TestGarminClient:
         assert data["sleepStress"] == [
             {"time": datetime(2026, 4, 11, 22, 0, tzinfo=UTC), "value": 18.0},
             {"time": datetime(2026, 4, 11, 22, 6, tzinfo=UTC), "value": 22.0},
+        ]
+        # Sorted by start; unknown levels and malformed entries are dropped.
+        assert data["sleepStages"] == [
+            {
+                "stage": stage,
+                "start": datetime(2026, 4, 11, *start, tzinfo=UTC),
+                "end": datetime(2026, 4, 11, *end, tzinfo=UTC),
+            }
+            for stage, start, end in (
+                ("light", (20, 0), (20, 10)),
+                ("deep", (20, 10), (20, 40)),
+                ("rem", (20, 40), (21, 0)),
+                ("awake", (21, 0), (21, 5)),
+            )
         ]
         assert data["sleepScores"]["overall"]["qualifierKey"] == "GOOD"
         assert data["sleepScores"]["stress"] == {
@@ -1799,6 +1846,7 @@ class TestGarminClient:
         assert data["avgSleepHeartRate"] is None
         assert data["sleepBodyBatteryChange"] is None
         assert data["sleepStress"] == []
+        assert data["sleepStages"] == []
         assert data["sleepScores"] == {"overall": {"value": 84}}
         assert data["sleepScoreFeedback"] is None
 
