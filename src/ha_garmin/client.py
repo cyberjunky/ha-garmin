@@ -860,6 +860,31 @@ def _local_timestamp_ms_to_datetime(
     return datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC)
 
 
+# activityLevel in the sleep response's sleepLevels.
+_SLEEP_STAGES: dict[int, str] = {0: "deep", 1: "light", 2: "rem", 3: "awake"}
+
+
+def _sleep_stage_series(raw: Any) -> list[dict[str, Any]]:
+    """Simplify the sleep response's stages to [{stage, start, end}].
+
+    Garmin reports one entry per stretch of a stage, with GMT times without an
+    offset. Entries with an unknown level or an unreadable time are dropped.
+    """
+    if not isinstance(raw, list):
+        return []
+    series = []
+    for level in raw:
+        if not isinstance(level, dict):
+            continue
+        stage = _SLEEP_STAGES.get(level.get("activityLevel"))  # type: ignore[arg-type]
+        start = _parse_gmt(level.get("startGMT"))
+        end = _parse_gmt(level.get("endGMT"))
+        if stage is None or start is None or end is None or end <= start:
+            continue
+        series.append({"stage": stage, "start": start, "end": end})
+    return sorted(series, key=lambda entry: entry["start"])
+
+
 def _sleep_stress_series(raw: Any) -> list[dict[str, Any]]:
     """Simplify the sleep response's stress samples to [{time, value}].
 
@@ -3442,6 +3467,7 @@ class GarminClient:
         avg_sleep_heart_rate = None
         sleep_body_battery_change = None
         sleep_stress = None
+        sleep_stages = None
         sleep_scores = None
         sleep_score_feedback = None
         sleep_score_insight = None
@@ -3460,6 +3486,7 @@ class GarminClient:
             restless_moments_count = sleep_data.get("restlessMomentsCount")
             sleep_body_battery_change = sleep_data.get("bodyBatteryChange")
             sleep_stress = _sleep_stress_series(sleep_data.get("sleepStress"))
+            sleep_stages = _sleep_stage_series(sleep_data.get("sleepLevels"))
             try:
                 daily_sleep = sleep_data.get("dailySleepDTO") or {}
                 sleep_alignment = daily_sleep.get("sleepAlignment") or {}
@@ -3577,6 +3604,7 @@ class GarminClient:
             "avgSleepHeartRate": avg_sleep_heart_rate,
             "sleepBodyBatteryChange": sleep_body_battery_change,
             "sleepStress": sleep_stress,
+            "sleepStages": sleep_stages,
             "sleepScores": sleep_scores,
             "sleepScoreFeedback": sleep_score_feedback,
             "sleepScoreInsight": sleep_score_insight,
