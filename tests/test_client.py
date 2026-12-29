@@ -4228,6 +4228,179 @@ class TestLatestHeartRate:
         assert data["latestHeartRateTime"] == sample["latestHeartRateTime"]
 
 
+class TestBodyBatteryTimeline:
+    """The day's Body Battery samples, from the daily stress response."""
+
+    _DAY = {
+        "bodyBatteryValueDescriptorsDTOList": [
+            {
+                "bodyBatteryValueDescriptorIndex": 0,
+                "bodyBatteryValueDescriptorKey": "timestamp",
+            },
+            {
+                "bodyBatteryValueDescriptorIndex": 2,
+                "bodyBatteryValueDescriptorKey": "bodyBatteryLevel",
+            },
+        ],
+        "bodyBatteryValuesArray": [
+            [1775945160000, "MEASURED", 61, 3.0],
+            [1775944980000, "MEASURED", 60, 3.0],
+        ],
+    }
+    _SERIES = [
+        {"time": datetime(2026, 4, 11, 22, 3, tzinfo=UTC), "value": 60},
+        {"time": datetime(2026, 4, 11, 22, 6, tzinfo=UTC), "value": 61},
+    ]
+
+    async def test_get_body_battery_timeline(self):
+        from ha_garmin.const import DAILY_STRESS_URL
+
+        client = GarminClient(_make_auth())
+        client._request = AsyncMock(return_value=self._DAY)
+        assert await client.get_body_battery_timeline(date(2026, 4, 12)) == self._SERIES
+        client._request.assert_awaited_once_with(
+            "GET", f"{DAILY_STRESS_URL}/2026-04-12"
+        )
+
+    @pytest.mark.parametrize("response", [None, [], {}])
+    async def test_no_samples(self, response):
+        client = GarminClient(_make_auth())
+        client._request = AsyncMock(return_value=response)
+        assert await client.get_body_battery_timeline() == []
+
+    def test_level_column_follows_the_descriptors(self):
+        from ha_garmin.client import _body_battery_series
+
+        data = {
+            "bodyBatteryValueDescriptorsDTOList": [
+                {
+                    "bodyBatteryValueDescriptorIndex": 1,
+                    "bodyBatteryValueDescriptorKey": "bodyBatteryLevel",
+                }
+            ],
+            "bodyBatteryValuesArray": [[1775944980000, 60]],
+        }
+        assert _body_battery_series(data) == self._SERIES[:1]
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "bad",
+            [],
+            [1775944980000, "MEASURED"],
+            [None, "MEASURED", 60, 3.0],
+            [1775944980000, "MEASURED", None, 3.0],
+            [1775944980000, "MEASURED", -1, 3.0],
+            [1e30, "MEASURED", 60, 3.0],
+        ],
+    )
+    def test_unusable_rows_are_dropped(self, row):
+        from ha_garmin.client import _body_battery_series
+
+        assert _body_battery_series({"bodyBatteryValuesArray": [row]}) == []
+
+    async def _core(self, client, sync, day=date(2026, 4, 12), **kwargs):
+        summary = {"dailyStepGoal": 1, "lastSyncTimestampGMT": sync}
+        with (
+            patch.object(
+                client, "_get_user_summary_raw", AsyncMock(return_value=summary)
+            ),
+            patch.object(client, "get_daily_steps", AsyncMock(return_value=[])),
+            patch.object(client, "_get_sleep_data_raw", AsyncMock(return_value={})),
+        ):
+            return await client.fetch_core_data(day, **kwargs)
+
+    async def test_core_data_only_when_asked(self):
+        client = GarminClient(_make_auth())
+        client.get_body_battery_timeline = AsyncMock(return_value=self._SERIES)
+        data = await self._core(client, "2026-04-12T06:00:00.0")
+        assert "bodyBatteryTimeline" not in data
+        client.get_body_battery_timeline.assert_not_awaited()
+
+    async def test_core_data_fetches_once_per_sync(self):
+        client = GarminClient(_make_auth())
+        client.get_body_battery_timeline = AsyncMock(return_value=self._SERIES)
+        for sync, calls in (("06", 1), ("06", 1), ("07", 2)):
+            data = await self._core(
+                client, f"2026-04-12T{sync}:00:00.0", body_battery_timeline=True
+            )
+            assert data["bodyBatteryTimeline"] == self._SERIES
+            assert client.get_body_battery_timeline.await_count == calls
+
+    async def test_failed_fetch_keeps_the_day_and_retries(self):
+        client = GarminClient(_make_auth())
+        client.get_body_battery_timeline = AsyncMock(
+            side_effect=[self._SERIES, GarminAPIError("down", 500), []]
+        )
+        await self._core(client, "2026-04-12T06:00:00.0", body_battery_timeline=True)
+        data = await self._core(
+            client, "2026-04-12T07:00:00.0", body_battery_timeline=True
+        )
+        assert data["bodyBatteryTimeline"] == self._SERIES
+        data = await self._core(
+            client, "2026-04-12T07:00:00.0", body_battery_timeline=True
+        )
+        assert data["bodyBatteryTimeline"] == []
+
+    async def test_new_day_never_shows_yesterdays_samples(self):
+        client = GarminClient(_make_auth())
+        client.get_body_battery_timeline = AsyncMock(
+            side_effect=[self._SERIES, GarminAPIError("down", 500)]
+        )
+        sync = "2026-04-12T21:00:00.0"
+        await self._core(client, sync, body_battery_timeline=True)
+        data = await self._core(
+            client, sync, date(2026, 4, 13), body_battery_timeline=True
+        )
+        assert data["bodyBatteryTimeline"] == []
+
+
+class TestSetActivityName:
+    async def test_sends_only_the_name(self):
+        from ha_garmin.const import ACTIVITY_DETAILS_URL
+
+        client = GarminClient(_make_auth())
+        client._put_request = AsyncMock(return_value={})
+        await client.set_activity_name(12345, " W3 · Progressive 8 km ")
+        client._put_request.assert_awaited_once_with(
+            f"{ACTIVITY_DETAILS_URL}/12345",
+            {"activityId": 12345, "activityName": "W3 · Progressive 8 km"},
+        )
+
+    @pytest.mark.parametrize(
+        ("activity_id", "name"), [(0, "Run"), (12345, ""), (12345, "  "), (12345, None)]
+    )
+    async def test_rejects_bad_input(self, activity_id, name):
+        client = GarminClient(_make_auth())
+        client._put_request = AsyncMock()
+        with pytest.raises(ValueError):
+            await client.set_activity_name(activity_id, name)
+        client._put_request.assert_not_awaited()
+
+
+class TestOptionalSolar:
+    @pytest.mark.parametrize(("kwargs", "calls"), [({}, 1), ({"solar": False}, 0)])
+    async def test_solar_requests(self, kwargs, calls):
+        client = GarminClient(_make_auth())
+        with (
+            patch.object(client, "get_gear_list", AsyncMock(return_value=[])),
+            patch.object(client, "get_user_profile", AsyncMock(return_value=_PROFILE)),
+            patch.object(
+                client, "get_devices", AsyncMock(return_value=[{"deviceId": 4}])
+            ),
+            patch.object(client, "get_device_last_used", AsyncMock(return_value={})),
+            patch.object(client, "get_device_alarms", AsyncMock(return_value=[])),
+            patch.object(client, "get_sensors", AsyncMock(return_value=[])),
+            patch.object(
+                client, "get_device_solar_data", AsyncMock(return_value={})
+            ) as solar,
+        ):
+            data = await client.fetch_gear_data(**kwargs)
+        assert solar.await_count == calls
+        assert data["solarIntensity"] == []
+        assert len(data["devices"]) == 1
+
+
 class TestLifetimeTotals:
     """Lifetime totals: optional, hourly, and a profile that hides them is reported."""
 
