@@ -134,12 +134,12 @@ Optimized methods that group related API calls for Home Assistant coordinators:
 
 | Method | API Calls | Data Returned |
 | ------ | --------- | ------------- |
-| `fetch_core_data(latest_heart_rate=False)` | 3+ | Steps, distance, calories, HR, stress, sleep, skin temperature change, body battery, SPO2; with `latest_heart_rate=True` also the latest heart rate sample (re-fetched only after a new watch sync) |
+| `fetch_core_data(latest_heart_rate=False, body_battery_timeline=False)` | 3+ | Steps, distance, calories, HR, stress, sleep, skin temperature change, body battery, SPO2; with `latest_heart_rate=True` also the latest heart rate sample (re-fetched only after a new watch sync), and with `body_battery_timeline=True` the day's Body Battery samples as `bodyBatteryTimeline` (same) |
 | `fetch_body_data()` | 3 | Weight, BMI, body fat, hydration, fitness age |
 | `fetch_activity_data()` | 7+ | Activities, workouts, HR zones, polylines, training calendar (scheduled workouts, with steps and targets for today's and the next one), upcoming events and the plan goal event, and dog profiles (`dogs`) |
 | `fetch_training_data()` | 8+ | Training readiness, status, VO2 Max (running and cycling), heat/altitude acclimation, HRV, lactate, endurance/hill scores, power-to-weight |
 | `fetch_goals_data(lifetime_totals=True)` | 4–5 | Goals (active/future/history), badges, user level, lifetime totals (at most hourly; `lifetimeTotalsHidden` when the profile hides them, asked again next poll; skip with `lifetime_totals=False`) |
-| `fetch_gear_data()` | 6+ | Gear items with usage totals and notes (gear v2, no per-item stats calls), device alarms, solar intensity (daily avg + gain), devices, last sync, paired sensors |
+| `fetch_gear_data(solar=True)` | 6+ | Gear items with usage totals and notes (gear v2, no per-item stats calls), device alarms, solar intensity (daily avg + gain; one call per device, skip with `solar=False`), devices, last sync, paired sensors |
 | `fetch_blood_pressure_data()` | 1 | Blood pressure measurements |
 | `fetch_menstrual_data()` | 2 | Menstrual cycle data |
 | `fetch_nutrition_data()` | 1 | Nutrition log: consumed macros, goals, per-meal breakdown |
@@ -159,6 +159,7 @@ Methods for logging data back to Garmin Connect, suitable for Home Assistant ser
 | `upload_activity(file_path)` | Upload a FIT / GPX / TCX file |
 | `set_active_gear(activity_type, setting, gear_uuid)` | Set default gear for an activity type |
 | `add_gear_to_activity(gear_uuid, activity_id)` | Associate gear with an activity |
+| `set_activity_name(activity_id, name)` | Rename an activity; sends only the name |
 | `set_activity_dogs(activity_id, dog_ids)` | Set the exact dogs on an activity (empty list removes all); sends only the dog fields |
 | `add_dogs_to_activity(activity_id, dog_ids)` | Add dogs to an activity, keeping existing ones; returns the resulting IDs |
 | `remove_dogs_from_activity(activity_id, dog_ids)` | Remove dogs from an activity, keeping the others; returns the resulting IDs |
@@ -194,6 +195,7 @@ The method automatically fetches the correct meal slot ID and time for the day. 
 | `get_sleep_data(date)` | Garmin's full sleep record for any date: totals plus the overnight series (Pulse Ox per minute, heart rate, respiration, movement, sleep stages, restless moments, stress, Body Battery, HRV) |
 | `get_daily_steps()` | Steps for date range |
 | `get_daily_heart_rate(date)` | A day's heart rate: resting/min/max and the samples (`[UTC epoch ms, bpm]`, about every 2 minutes) |
+| `get_body_battery_timeline(date)` | A day's Body Battery samples as `[{time, value}]` with UTC datetimes, about every 3 minutes (default: today) |
 | `get_latest_heart_rate()` | Newest heart rate sample and its UTC time (yesterday's last right after midnight); only as recent as the last watch sync |
 | `get_move_iq_events(date)` | A day's Move IQ events: type, start/end (GMT and local) and duration in minutes. Not saved activities: Garmin Connect shows them only in the day's timeline |
 | `get_body_composition()` | Latest weigh-in: weight, BMI, body fat |

@@ -32,6 +32,7 @@ from .const import (
     DAILY_EVENTS_URL,
     DAILY_HEART_RATE_URL,
     DAILY_STEPS_URL,
+    DAILY_STRESS_URL,
     DEFAULT_HEADERS,
     DEVICE_LAST_USED_URL,
     DEVICE_SOLAR_URL,
@@ -885,6 +886,42 @@ def _sleep_stage_series(raw: Any) -> list[dict[str, Any]]:
     return sorted(series, key=lambda entry: entry["start"])
 
 
+def _body_battery_series(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Simplify the daily stress response's Body Battery rows to [{time, value}].
+
+    Each row is a list that starts with an epoch-ms timestamp; the descriptors
+    say which column holds the level. Rows without a usable level are dropped.
+    """
+    level_index = 2
+    descriptors = data.get("bodyBatteryValueDescriptorsDTOList")
+    for descriptor in descriptors if isinstance(descriptors, list) else []:
+        if (
+            isinstance(descriptor, dict)
+            and descriptor.get("bodyBatteryValueDescriptorKey") == "bodyBatteryLevel"
+        ):
+            index = descriptor.get("bodyBatteryValueDescriptorIndex")
+            if isinstance(index, int) and index > 0:
+                level_index = index
+    rows = data.get("bodyBatteryValuesArray")
+    series = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, list) or len(row) <= level_index:
+            continue
+        timestamp, value = row[0], row[level_index]
+        if (
+            not isinstance(timestamp, (int, float))
+            or not isinstance(value, (int, float))
+            or value < 0
+        ):
+            continue
+        try:
+            measured = datetime.fromtimestamp(timestamp / 1000, tz=UTC)
+        except (ValueError, OverflowError, OSError):
+            continue
+        series.append({"time": measured, "value": value})
+    return sorted(series, key=lambda sample: sample["time"])
+
+
 def _sleep_stress_series(raw: Any) -> list[dict[str, Any]]:
     """Simplify the sleep response's stress samples to [{time, value}].
 
@@ -1313,6 +1350,10 @@ class GarminClient:
         # Latest heart rate sample and the watch sync it was fetched after.
         self._latest_heart_rate: dict[str, Any] = {}
         self._latest_heart_rate_sync: Any = None
+        # Body Battery samples, and the day and watch sync they belong to.
+        self._body_battery_timeline: list[dict[str, Any]] = []
+        self._body_battery_timeline_day: date | None = None
+        self._body_battery_timeline_sync: Any = None
         # Per-activity lookups that only need one API call per new activity.
         self._summary_fields_cache = _PerActivityCache(
             self._EBIKE_FIELDS_EMPTY_RETRY_LIMIT
@@ -2323,6 +2364,20 @@ class GarminClient:
         data = await self._request("GET", url, params=params)
         return data if isinstance(data, dict) else {}
 
+    async def get_body_battery_timeline(
+        self, target_date: date | None = None
+    ) -> list[dict[str, Any]]:
+        """Get a day's Body Battery samples as [{time, value}], times in UTC.
+
+        About one sample every 3 minutes. They only reach Garmin when the
+        watch syncs.
+        """
+        if target_date is None:
+            target_date = self.today()
+        url = f"{DAILY_STRESS_URL}/{target_date.isoformat()}"
+        data = await self._request("GET", url)
+        return _body_battery_series(data) if isinstance(data, dict) else []
+
     async def get_move_iq_events(
         self, target_date: date | None = None
     ) -> list[dict[str, Any]]:
@@ -3228,6 +3283,23 @@ class GarminClient:
         url = f"{GEAR_LINK_URL}/{gear_uuid}/activity/{activity_id}"
         return await self._put_request(url)
 
+    async def set_activity_name(self, activity_id: int, name: str) -> dict[str, Any]:
+        """Rename an activity.
+
+        Sends only the name, so nothing else on the activity changes.
+
+        Args:
+            activity_id: ID of the activity
+            name: The new name; surrounding whitespace is removed
+        """
+        activity_id = _validate_positive_int(activity_id, "activity_id")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty string")
+        url = f"{ACTIVITY_DETAILS_URL}/{activity_id}"
+        return await self._put_request(
+            url, {"activityId": activity_id, "activityName": name.strip()}
+        )
+
     async def set_activity_dogs(
         self, activity_id: int, dog_ids: list[int]
     ) -> dict[str, Any]:
@@ -3373,7 +3445,11 @@ class GarminClient:
     # ========== Multi-Coordinator Fetch Methods ==========
 
     async def fetch_core_data(
-        self, target_date: date | None = None, *, latest_heart_rate: bool = False
+        self,
+        target_date: date | None = None,
+        *,
+        latest_heart_rate: bool = False,
+        body_battery_timeline: bool = False,
     ) -> dict[str, Any]:
         """Fetch core data: summary, daily steps, sleep.
 
@@ -3381,8 +3457,13 @@ class GarminClient:
         (see get_latest_heart_rate), re-fetched only after a new watch sync,
         since samples can't change in between.
 
+        With body_battery_timeline, also bodyBatteryTimeline: the day's samples
+        (see get_body_battery_timeline), re-fetched only after a new watch sync
+        or on a new day.
+
         API calls: get_user_summary, get_daily_steps, get_sleep_data (3 calls),
-                   plus get_latest_heart_rate (1-2) per new sync if asked
+                   plus get_latest_heart_rate (1-2) and
+                   get_body_battery_timeline (1) per new sync if asked
         """
         if target_date is None:
             target_date = self.today()
@@ -3616,7 +3697,30 @@ class GarminClient:
                     summary_raw.get("lastSyncTimestampGMT")
                 )
             )
+        if body_battery_timeline:
+            data["bodyBatteryTimeline"] = await self._body_battery_timeline_since_sync(
+                target_date, summary_raw.get("lastSyncTimestampGMT")
+            )
         return _add_computed_fields(data)
+
+    async def _body_battery_timeline_since_sync(
+        self, day: date, last_sync: Any
+    ) -> list[dict[str, Any]]:
+        """A day's Body Battery samples, fetched again only on a new sync or day.
+
+        A failed fetch keeps the samples of the same day, so the next poll
+        retries; another day's samples are never returned.
+        """
+        if day != self._body_battery_timeline_day:
+            self._body_battery_timeline = []
+            self._body_battery_timeline_day = day
+            self._body_battery_timeline_sync = None
+        if last_sync is None or last_sync != self._body_battery_timeline_sync:
+            series = await self._safe_call(self.get_body_battery_timeline, day)
+            if series is not None:
+                self._body_battery_timeline = series
+                self._body_battery_timeline_sync = last_sync
+        return self._body_battery_timeline
 
     async def _latest_heart_rate_since_sync(self, last_sync: Any) -> dict[str, Any]:
         """Latest heart rate, fetched again only when the watch has synced.
@@ -4035,12 +4139,15 @@ class GarminClient:
         self._slow_cache["lifetime_totals"] = (time.monotonic(), result)
         return result
 
-    async def fetch_gear_data(self, timezone: str | None = None) -> dict[str, Any]:
+    async def fetch_gear_data(
+        self, timezone: str | None = None, *, solar: bool = True
+    ) -> dict[str, Any]:
         """Fetch gear data: gear, defaults, stats, alarms, solar, devices, sensors.
 
         API calls: get_gear_list (usage totals included), get_gear_defaults,
-                   get_devices, get_device_alarms, get_device_solar_data×N,
-                   get_device_last_used, get_sensors
+                   get_devices, get_device_alarms, get_device_last_used,
+                   get_sensors, plus get_device_solar_data for every device
+                   unless solar is False (solarIntensity is then empty)
         """
         gear = await self._safe_call(self.get_gear_list) or []
         gear_defaults: list[dict[str, Any]] = []
@@ -4107,14 +4214,15 @@ class GarminClient:
         alarms = await self._safe_call(self.get_device_alarms, devices)
         next_alarms = self._calculate_next_active_alarms(alarms, timezone)
 
-        # Solar intensity per solar-capable device
+        # Solar intensity. No known field says which devices can charge from the
+        # sun, so every device is asked; the ones without data are skipped.
         solar_intensity: list[dict[str, Any]] = []
-        for device in devices:
+        for device in devices if solar else []:
             device_id = device.get("deviceId")
             if not device_id:
                 continue
-            solar = await self._safe_call(self.get_device_solar_data, device_id)
-            dtos = (solar or {}).get("solarDailyDataDTOs") or []
+            solar_data = await self._safe_call(self.get_device_solar_data, device_id)
+            dtos = (solar_data or {}).get("solarDailyDataDTOs") or []
             if not dtos:
                 continue
             readings = dtos[0].get("solarInputReadings") or []
