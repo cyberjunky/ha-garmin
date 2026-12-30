@@ -4753,3 +4753,89 @@ class TestMoveIQ:
         )
         with pytest.raises(GarminAPIError):
             await client.fetch_move_iq_data(date(2026, 12, 3))
+
+
+class TestCourses:
+    """Course reads and the parse-then-save flow use no local files."""
+
+    GPX = b'<gpx><trk><trkseg><trkpt lat="1" lon="2"/><trkpt lat="3" lon="4"/></trkseg></trk></gpx>'
+    URL = f"{GARMIN_CONNECT_API}/course-service/course"
+    POINTS = [{"latitude": 1, "longitude": 2}, {"latitude": 3, "longitude": 4}]
+
+    async def test_reads(self):
+        client = GarminClient(_make_auth())
+        profile = MagicMock(display_name="a/b")
+        course = {"courseId": 42}
+        with (
+            patch.object(client, "get_user_profile", return_value=profile),
+            patch.object(client, "_request", side_effect=[[course], course]) as get,
+        ):
+            assert await client.get_courses() == [course]
+            assert await client.get_course(42) == course
+        assert get.await_args_list == [
+            call("GET", f"{self.URL}/owner/a%2Fb"),
+            call("GET", f"{self.URL}/42"),
+        ]
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 1.5, "../"])
+    async def test_invalid_id(self, bad):
+        client = GarminClient(_make_auth())
+        with patch.object(client, "_request") as get, pytest.raises(ValueError):
+            await client.get_course(bad)
+        get.assert_not_awaited()
+
+    @pytest.mark.parametrize("privacy, rule", [("private", 2), ("public", 1)])
+    async def test_import(self, privacy, rule, caplog):
+        client = GarminClient(_make_auth())
+        parsed = {"courseName": "Parsed", "geoPoints": self.POINTS}
+        saved = {"courseId": 42}
+        caplog.set_level("DEBUG")
+        with patch.object(
+            client._http,
+            "request",
+            side_effect=[_mock_response(parsed), _mock_response(saved, 201)],
+        ) as post:
+            options = {} if privacy == "private" else {"privacy": privacy}
+            assert await client.import_course_gpx(self.GPX, **options) == saved
+        parse, save = post.await_args_list
+        assert parse.args == ("POST", client._get_url(f"{self.URL}/import"))
+        assert parse.kwargs["files"]["file"] == (
+            "course.gpx",
+            self.GPX,
+            "application/gpx+xml",
+        )
+        assert save.args == ("POST", client._get_url(self.URL))
+        body = save.kwargs["json"]
+        assert body["rulePK"] == rule
+        assert body["geoPoints"] == self.POINTS
+        assert body["startPoint"] == self.POINTS[0]
+        assert body["courseName"] == "Parsed"
+        assert "geoPoints" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "bad", [b"", b"<gpx/>", b"<!DOCTYPE gpx>" + GPX, GPX.replace(b'"1"', b'"91"')]
+    )
+    async def test_invalid_gpx(self, bad):
+        client = GarminClient(_make_auth())
+        with patch.object(client._http, "request") as post, pytest.raises(ValueError):
+            await client.import_course_gpx(bad)
+        post.assert_not_awaited()
+
+    @pytest.mark.parametrize("points", [None, [], POINTS[:1], [{}, {}]])
+    async def test_invalid_parse_never_saved(self, points):
+        client = GarminClient(_make_auth())
+        response = _mock_response({"geoPoints": points})
+        with (
+            patch.object(client._http, "request", return_value=response) as post,
+            pytest.raises(GarminAPIError),
+        ):
+            await client.import_course_gpx(self.GPX)
+        post.assert_awaited_once()
+
+    async def test_course_read_does_not_log_route(self, caplog):
+        client = GarminClient(_make_auth())
+        course = {"courseId": 42, "courseName": "private route"}
+        caplog.set_level("DEBUG")
+        with patch.object(client._http, "request", return_value=_mock_response(course)):
+            assert await client.get_course(42) == course
+        assert "private route" not in caplog.text

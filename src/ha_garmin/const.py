@@ -100,6 +100,8 @@ UPLOAD_URL = f"{GARMIN_CONNECT_API}/upload-service/upload"
 ACTIVITY_CREATE_URL = f"{GARMIN_CONNECT_API}/activity-service/activity"
 ACTIVITY_DOWNLOAD_URL = f"{GARMIN_CONNECT_API}/download-service/files/activity"
 ACTIVITY_EXPORT_URL = f"{GARMIN_CONNECT_API}/download-service/export"
+COURSE_URL = f"{GARMIN_CONNECT_API}/course-service/course"
+COURSE_IMPORT_URL = f"{COURSE_URL}/import"
 GEAR_LINK_URL = f"{GARMIN_CONNECT_API}/gear-service/gear/link"
 ANIMAL_URL = f"{GARMIN_CONNECT_API}/animal-service/animal"
 
