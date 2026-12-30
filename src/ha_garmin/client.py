@@ -13,6 +13,7 @@ from datetime import UTC, date, datetime, timedelta, tzinfo
 from datetime import timezone as fixed_timezone
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, unquote, urlsplit
+from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .const import (
@@ -29,6 +30,8 @@ from .const import (
     BODY_COMPOSITION_URL,
     CALENDAR_EVENTS_URL,
     CALENDAR_URL,
+    COURSE_IMPORT_URL,
+    COURSE_URL,
     DAILY_EVENTS_URL,
     DAILY_HEART_RATE_URL,
     DAILY_STEPS_URL,
@@ -288,6 +291,85 @@ def _assert_safe_url(url: str) -> None:
     decoded_path = unquote(urlsplit(url).path)
     if any(segment == ".." for segment in decoded_path.split("/")):
         raise ValueError(f"Invalid API URL: {url!r}")
+
+
+_MAX_COURSE_GPX_BYTES = 10 * 1024 * 1024
+
+
+def _xml_local_name(tag: str) -> str:
+    """Return an XML tag's local name without its namespace."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _validate_course_gpx(data: bytes) -> bytes:
+    """Require bounded GPX bytes with usable track geometry."""
+    if len(data) > _MAX_COURSE_GPX_BYTES:
+        raise ValueError("Course GPX must be 10 MiB or smaller")
+    upper = data.upper()
+    if b"\x00" in upper or b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise ValueError("Course GPX must not contain a DTD or entity declaration")
+    try:
+        root = ElementTree.fromstring(data)
+    except (ElementTree.ParseError, LookupError, ValueError) as err:
+        raise ValueError("Course GPX is not well-formed XML") from err
+    if _xml_local_name(root.tag) != "gpx":
+        raise ValueError("Course file root must be GPX")
+
+    found_segment = False
+    for track in root:
+        if _xml_local_name(track.tag) != "trk":
+            continue
+        for segment in track:
+            if _xml_local_name(segment.tag) != "trkseg":
+                continue
+            points = [
+                point for point in segment if _xml_local_name(point.tag) == "trkpt"
+            ]
+            for point in points:
+                try:
+                    latitude = float(point.attrib["lat"])
+                    longitude = float(point.attrib["lon"])
+                except (KeyError, TypeError, ValueError) as err:
+                    raise ValueError(
+                        "Course GPX track points require numeric latitude and longitude"
+                    ) from err
+                if not (
+                    math.isfinite(latitude)
+                    and math.isfinite(longitude)
+                    and -90 <= latitude <= 90
+                    and -180 <= longitude <= 180
+                ):
+                    raise ValueError("Course GPX track point coordinates are invalid")
+            if len(points) >= 2:
+                found_segment = True
+    if not found_segment:
+        raise ValueError(
+            "Course GPX requires a track segment with at least two track points"
+        )
+    return data
+
+
+def _validate_course_geo_points(value: Any) -> list[dict[str, Any]]:
+    """Validate the point array returned by Garmin's GPX parser."""
+    if not isinstance(value, list) or len(value) < 2:
+        raise GarminAPIError("Course GPX parse returned fewer than two points")
+    for point in value:
+        if not isinstance(point, dict):
+            raise GarminAPIError("Course GPX parse returned an invalid geo point")
+        latitude = point.get("latitude")
+        longitude = point.get("longitude")
+        if (
+            isinstance(latitude, bool)
+            or isinstance(longitude, bool)
+            or not isinstance(latitude, numbers.Real)
+            or not isinstance(longitude, numbers.Real)
+            or not math.isfinite(float(latitude))
+            or not math.isfinite(float(longitude))
+            or not -90 <= float(latitude) <= 90
+            or not -180 <= float(longitude) <= 180
+        ):
+            raise GarminAPIError("Course GPX parse returned invalid coordinates")
+    return value
 
 
 def _sanitize_filename(name: str) -> str:
@@ -2549,7 +2631,7 @@ class GarminClient:
 
         _assert_safe_url(url)
         full_url = self._get_url(url)
-        _LOGGER.debug("POST %s with payload: %s", full_url, json_data)
+        _LOGGER.debug("POST %s", full_url)
 
         async def _do_post(hdrs: dict[str, str]) -> HttpResponse:
             return await self._http.request(
@@ -3182,6 +3264,132 @@ class GarminClient:
             content = await asyncio.to_thread(_extract)
 
         return content
+
+    async def get_courses(self) -> list[dict[str, Any]]:
+        """Get course summaries for the authenticated account."""
+        profile = await self.get_user_profile()
+        url = f"{COURSE_URL}/owner/{quote(profile.display_name, safe='')}"
+        data = await self._request("GET", url)
+        return data if isinstance(data, list) else []
+
+    async def get_course(self, course_id: int) -> dict[str, Any]:
+        """Get a Garmin Connect course by ID."""
+        course_id = _validate_positive_int(course_id, "course_id")
+        data = await self._request("GET", f"{COURSE_URL}/{course_id}")
+        return data if isinstance(data, dict) else {}
+
+    async def import_course_gpx(
+        self,
+        gpx_data: bytes,
+        *,
+        filename: str = "course.gpx",
+        course_name: str | None = None,
+        activity_type_id: int = 1,
+        privacy: str = "private",
+    ) -> dict[str, Any]:
+        """Parse GPX content and save it as a Garmin Connect course.
+
+        Garmin course creation is a two-stage flow: the import endpoint parses
+        and resamples the GPX without saving it, then the resulting points are
+        posted to the course endpoint.
+        """
+        if not isinstance(gpx_data, bytes):
+            raise ValueError("gpx_data must be bytes")
+        file_bytes = await asyncio.to_thread(_validate_course_gpx, gpx_data)
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError("filename must not be empty")
+        filename = _sanitize_filename(filename.strip())
+        if not filename.lower().endswith(".gpx"):
+            raise ValueError("Course import filename must end in .gpx")
+        activity_type_id = _validate_positive_int(activity_type_id, "activity_type_id")
+        privacy_rules = {"public": 1, "private": 2}
+        if not isinstance(privacy, str) or privacy not in privacy_rules:
+            raise ValueError("privacy must be 'private' or 'public'")
+        if course_name is not None:
+            if not isinstance(course_name, str) or not course_name.strip():
+                raise ValueError("course_name must not be empty")
+            course_name = course_name.strip()
+            if len(course_name) > 128:
+                raise ValueError("course_name must be 128 characters or fewer")
+
+        if not self._auth.is_authenticated:
+            raise GarminAuthError("Not authenticated")
+        await self._ensure_token_fresh()
+
+        def _headers() -> dict[str, str]:
+            headers = self._auth.get_api_headers()
+            headers.update(DEFAULT_HEADERS)
+            return headers
+
+        full_url = self._get_url(COURSE_IMPORT_URL)
+        _assert_safe_url(full_url)
+        files = {"file": (filename, file_bytes, "application/gpx+xml")}
+
+        async def _do_import(hdrs: dict[str, str]) -> HttpResponse:
+            return await self._http.request(
+                "POST", full_url, headers=hdrs, files=files, timeout=60
+            )
+
+        headers = _headers()
+        sent_token = self._auth.di_token
+        response = await _do_import(headers)
+        if response.status_code == 401:
+            refreshed = await self._auth.refresh_session(rejected_token=sent_token)
+            if not refreshed:
+                raise self._session_expired_error()
+            response = await _do_import(_headers())
+        if response.status_code not in (200, 201):
+            raise GarminAPIError(
+                f"Course GPX parse failed: {response.status_code}",
+                response.status_code,
+            )
+        try:
+            parsed = response.json()
+        except Exception as err:
+            raise GarminAPIError(
+                "Course GPX parse returned a non-JSON response"
+            ) from err
+        if not isinstance(parsed, dict):
+            raise GarminAPIError("Course GPX parse returned an invalid response")
+        geo_points = _validate_course_geo_points(parsed.get("geoPoints"))
+        course_points = parsed.get("coursePoints")
+        if course_points is None:
+            course_points = []
+        elif not isinstance(course_points, list):
+            raise GarminAPIError("Course GPX parse returned invalid course points")
+
+        name = course_name
+        if name is None:
+            parsed_name = parsed.get("courseName")
+            name = parsed_name.strip() if isinstance(parsed_name, str) else ""
+            if not name:
+                name = filename[:-4]
+        if not name:
+            raise ValueError("course_name must not be empty")
+        if len(name) > 128:
+            raise ValueError("course_name must be 128 characters or fewer")
+
+        payload = {
+            "activityTypePk": activity_type_id,
+            "hasTurnDetectionDisabled": False,
+            "geoPoints": geo_points,
+            "courseLines": [],
+            "coursePoints": course_points,
+            "startPoint": geo_points[0],
+            "elapsedSeconds": None,
+            "openStreetMap": False,
+            "coordinateSystem": "WGS84",
+            "rulePK": privacy_rules[privacy],
+            "courseName": name,
+            "matchedToSegments": False,
+            "includeLaps": False,
+            "hasPaceBand": False,
+            "hasPowerGuide": False,
+            "favorite": False,
+            "speedMeterPerSecond": None,
+            "sourceTypeId": 3,
+        }
+        return await self._post_request(COURSE_URL, payload)
 
     async def upload_activity(self, file_path: str) -> dict[str, Any]:
         """Upload an activity file (FIT, GPX, TCX).
