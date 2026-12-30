@@ -18,6 +18,9 @@ ACTIVITIES_URL = (
 ACTIVITY_DETAILS_URL = f"{GARMIN_CONNECT_API}/activity-service/activity"
 WORKOUTS_URL = f"{GARMIN_CONNECT_API}/workout-service/workouts"
 WORKOUT_URL = f"{GARMIN_CONNECT_API}/workout-service/workout"
+# A plan's workouts have a UUID instead of a workout ID; this reads them.
+ADAPTIVE_WORKOUT_URL = f"{GARMIN_CONNECT_API}/workout-service/fbt-adaptive"
+GRAPHQL_URL = f"{GARMIN_CONNECT_API}/graphql-gateway/graphql"
 WORKOUT_SCHEDULE_URL = f"{GARMIN_CONNECT_API}/workout-service/schedule"
 CALENDAR_URL = f"{GARMIN_CONNECT_API}/calendar-service/year"
 CALENDAR_EVENTS_URL = f"{GARMIN_CONNECT_API}/calendar-service/events"
