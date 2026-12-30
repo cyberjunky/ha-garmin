@@ -491,6 +491,7 @@ class TestGarminClient:
         """
         auth = _make_auth()
         client = GarminClient(auth)
+        client.get_training_plan_workouts = AsyncMock(return_value=[])
 
         today = date.today()
         today_str = today.isoformat()
@@ -535,6 +536,7 @@ class TestGarminClient:
         """
         auth = _make_auth()
         client = GarminClient(auth)
+        client.get_training_plan_workouts = AsyncMock(return_value=[])
 
         today = date.today()
         today_str = today.isoformat()
@@ -656,6 +658,7 @@ class TestGarminClient:
     async def test_fetch_activity_data_plan_goal_event_beats_primary_event(self):
         """The plan's own goal event (with projections) takes precedence."""
         client = GarminClient(_make_auth())
+        client.get_training_plan_workouts = AsyncMock(return_value=[])
         today = date.today()
         atp_workout = {
             "id": 1,
@@ -3970,17 +3973,146 @@ class TestScheduledWorkoutSteps:
         _, get_workout = await self._fetch(client, [item], self._WORKOUT)
         get_workout.assert_not_awaited()
 
-    async def test_adaptive_item_without_workout_id_is_left_alone(self):
-        client = GarminClient(_make_auth())
-        item = {
+    _UUID = "0a1b2c3d-1111-2222-3333-444455556666"
+
+    def _plan_item(self, client):
+        return {
             "id": 1789814567000,
             "itemType": "fbtAdaptiveWorkout",
-            "title": "Basis",
+            "trainingPlanId": 45489509,
+            "title": "Drempel",
             "date": client.today().isoformat(),
+            "workoutId": None,
         }
-        data, get_workout = await self._fetch(client, [item], self._WORKOUT)
+
+    def _plan_workout(self, client, **changes):
+        return {
+            "scheduleDate": client.today().isoformat(),
+            "workoutUuid": self._UUID,
+            "workoutName": "Threshold",
+            "fbtAdaptivePlanId": 45489509,
+            "estimatedDurationInSecs": 2400,
+            **changes,
+        }
+
+    async def _fetch_plan(self, client, plan_workouts, detail):
+        """fetch_activity_data with a plan item; returns today's item and the HTTP mocks."""
+        answer = {
+            "data": {
+                "trainingPlanScalar": {
+                    "trainingPlanWorkoutScheduleDTOS": [
+                        {"workoutScheduleSummaries": plan_workouts}
+                    ]
+                }
+            }
+        }
+        post = AsyncMock(return_value=answer)
+        get = AsyncMock(return_value=detail)
+        with (
+            patch.object(client, "_post_request", post),
+            patch.object(client, "_request", get),
+        ):
+            data, get_workout = await self._fetch(
+                client, [self._plan_item(client)], self._WORKOUT
+            )
         get_workout.assert_not_awaited()
-        assert "workoutSteps" not in data["todayScheduledWorkout"]
+        assert "workoutSteps" not in data["scheduledWorkouts"][0]
+        assert data["nextScheduledWorkout"] == data["todayScheduledWorkout"]
+        return data["todayScheduledWorkout"], post, get
+
+    async def test_plan_workout_gets_duration_and_steps_once_per_hour(self):
+        client = GarminClient(_make_auth())
+        workouts = [
+            self._plan_workout(client, scheduleDate="2020-01-01", workoutUuid="x"),
+            self._plan_workout(client),
+        ]
+        today, post, get = await self._fetch_plan(client, workouts, self._WORKOUT)
+        assert today["estimatedDurationInSecs"] == 2400
+        assert today["estimatedDistanceInMeters"] == 4828.02
+        assert today["workoutSteps"][0]["targetValueOne"] == 141.0
+        post.assert_awaited_once()
+        assert client.today().isoformat() in post.await_args.args[1]["query"]
+        get.assert_awaited_once_with(
+            "GET", f"{GARMIN_CONNECT_API}/workout-service/fbt-adaptive/{self._UUID}"
+        )
+        again, post, get = await self._fetch_plan(client, workouts, self._WORKOUT)
+        assert again == today
+        post.assert_not_awaited()
+        get.assert_not_awaited()
+
+    async def test_plan_workout_keeps_duration_without_detail(self):
+        client = GarminClient(_make_auth())
+        today, _, _ = await self._fetch_plan(client, [self._plan_workout(client)], {})
+        assert today["estimatedDurationInSecs"] == 2400
+        assert "workoutSteps" not in today
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            [{"scheduleDate": "2020-01-01"}],
+            [{"isRestDay": True}],
+            [{"fbtAdaptivePlanId": 1}],
+            [{}, {"workoutName": "Base"}],
+            [],
+        ],
+        ids=["other day", "rest day", "other plan", "ambiguous", "no plan"],
+    )
+    async def test_plan_item_without_a_clear_match_is_left_alone(self, changes):
+        client = GarminClient(_make_auth())
+        today, _, get = await self._fetch_plan(
+            client, [self._plan_workout(client, **c) for c in changes], self._WORKOUT
+        )
+        assert "workoutSteps" not in today
+        assert "estimatedDurationInSecs" not in today
+        get.assert_not_awaited()
+
+    async def test_plan_name_decides_between_two_workouts(self):
+        client = GarminClient(_make_auth())
+        workouts = [
+            self._plan_workout(client, estimatedDurationInSecs=1),
+            self._plan_workout(client, workoutName="Drempel"),
+        ]
+        today, _, _ = await self._fetch_plan(client, workouts, {})
+        assert today["estimatedDurationInSecs"] == 2400
+
+    @pytest.mark.parametrize("answer", [{}, {"data": None}, {"data": {}}, []])
+    async def test_training_plan_workouts_unexpected_answer(self, answer):
+        client = GarminClient(_make_auth())
+        with patch.object(client, "_post_request", AsyncMock(return_value=answer)):
+            assert await client.get_training_plan_workouts() == []
+
+    async def test_refused_plan_request_is_quiet_and_not_repeated(self, caplog):
+        client = GarminClient(_make_auth())
+        with patch.object(
+            client._http, "request", return_value=_mock_response({}, 403)
+        ) as request:
+            for _ in range(2):
+                data, _ = await self._fetch(
+                    client, [self._plan_item(client)], self._WORKOUT
+                )
+        assert data["todayScheduledWorkout"]["title"] == "Drempel"
+        request.assert_awaited_once()
+        assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+    async def test_plan_request_timeout_is_retried_and_keeps_the_rest(self):
+        client = GarminClient(_make_auth())
+        with patch.object(
+            client, "_post_request", side_effect=GarminAPIError("timeout")
+        ) as post:
+            for _ in range(2):
+                data, _ = await self._fetch(
+                    client, [self._plan_item(client)], self._WORKOUT
+                )
+        assert data["todayScheduledWorkout"]["title"] == "Drempel"
+        # Today's and next are the same item: one try each, on both polls.
+        assert post.await_count == 4
+
+    @pytest.mark.parametrize("bad", ["", "../x", "123", None, _UUID + "/x"])
+    async def test_adaptive_workout_rejects_bad_uuid(self, bad):
+        client = GarminClient(_make_auth())
+        with patch.object(client, "_request") as get, pytest.raises(ValueError):
+            await client.get_adaptive_workout(bad)
+        get.assert_not_awaited()
 
     async def test_update_and_delete_drop_cached_detail(self):
         client = GarminClient(_make_auth())

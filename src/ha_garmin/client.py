@@ -23,6 +23,7 @@ from .const import (
     ACTIVITY_DOWNLOAD_URL,
     ACTIVITY_EXPORT_URL,
     ADAPTIVE_TRAINING_PLAN_URL,
+    ADAPTIVE_WORKOUT_URL,
     ANIMAL_URL,
     BADGES_URL,
     BLOOD_PRESSURE_SET_URL,
@@ -47,6 +48,7 @@ from .const import (
     GEAR_DEFAULTS_URL,
     GEAR_LINK_URL,
     GOALS_URL,
+    GRAPHQL_URL,
     HILL_SCORE_URL,
     HRV_URL,
     HYDRATION_LOG_URL,
@@ -765,6 +767,39 @@ def _workout_detail_fields(workout: dict[str, Any]) -> dict[str, Any]:
         "workoutSteps": steps,
     }
     return {k: v for k, v in fields.items() if v is not None}
+
+
+_UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _match_plan_workout(
+    item: dict[str, Any], plan_workouts: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The plan workout behind a calendar item without a workoutId, else {}.
+
+    The two share no ID, so this goes by date, then plan, then name. Names can
+    differ in language, so a single remaining workout matches without one. Any
+    doubt gives {}: no steps are better than another workout's steps.
+    """
+    candidates = [
+        w
+        for w in plan_workouts
+        if str(w.get("scheduleDate") or "")[:10] == item.get("date")
+        and not w.get("isRestDay")
+    ]
+    if plan_id := item.get("trainingPlanId"):
+        candidates = [
+            w
+            for w in candidates
+            if not (
+                ids := {w.get("trainingPlanId"), w.get("fbtAdaptivePlanId")} - {None, 0}
+            )
+            or plan_id in ids
+        ]
+    named = [w for w in candidates if w.get("workoutName") == item.get("title")]
+    if len(named) == 1:
+        return named[0]
+    return candidates[0] if len(candidates) == 1 else {}
 
 
 def _latest_heart_rate_sample(data: dict[str, Any]) -> dict[str, Any]:
@@ -2095,6 +2130,102 @@ class GarminClient:
         data = await self._request("GET", f"{WORKOUT_URL}/{workout_id}")
         return data if isinstance(data, dict) else {}
 
+    async def get_adaptive_workout(self, workout_uuid: str) -> dict[str, Any]:
+        """Get one training plan workout's definition by its UUID.
+
+        Garmin Coach / adaptive plan workouts have no workoutId, so get_workout
+        can't read them. The UUIDs come from get_training_plan_workouts.
+        """
+        if not isinstance(workout_uuid, str) or not _UUID_PATTERN.fullmatch(
+            workout_uuid
+        ):
+            raise ValueError("workout_uuid must be a UUID")
+        data = await self._request("GET", f"{ADAPTIVE_WORKOUT_URL}/{workout_uuid}")
+        return data if isinstance(data, dict) else {}
+
+    async def get_training_plan_workouts(
+        self, target_date: date | None = None
+    ) -> list[dict[str, Any]]:
+        """Get the active training plans' workouts around a date.
+
+        Each has a scheduleDate, workoutUuid, workoutName and, when Garmin
+        knows them, estimatedDurationInSecs and estimatedDistanceInMeters.
+        Empty without an active plan.
+        """
+        day = target_date or self.today()
+        query = (
+            f'query{{trainingPlanScalar(calendarDate:"{day.isoformat()}", '
+            'lang:"en-US", firstDayOfWeek:"monday")}'
+        )
+        answer = await self._post_request(
+            GRAPHQL_URL, {"query": query}, log_failure=False
+        )
+        data = answer.get("data") if isinstance(answer, dict) else None
+        plan_data = data.get("trainingPlanScalar") if isinstance(data, dict) else None
+        plans = (
+            plan_data.get("trainingPlanWorkoutScheduleDTOS")
+            if isinstance(plan_data, dict)
+            else None
+        )
+        return [
+            workout
+            for plan in (plans if isinstance(plans, list) else [])
+            if isinstance(plan, dict)
+            for workout in plan.get("workoutScheduleSummaries") or []
+            if isinstance(workout, dict)
+        ]
+
+    async def _plan_workout_fields(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Duration, distance and steps for a scheduled item without a workoutId.
+
+        At most two calls an hour per workout, also when they fail: this is an
+        extra, so a refusal is only logged at debug level and changes nothing.
+        """
+
+        async def _cached(key: str, func: Any, arg: Any) -> Any:
+            cached = self._slow_cache.get(key)
+            if cached and time.monotonic() - cached[0] < _SLOW_CACHE_SECONDS:
+                return cached[1]
+            try:
+                value = await func(arg)
+            except GarminAuthError:
+                raise
+            except GarminConnectError as err:
+                _LOGGER.debug("Training plan workout not available: %s", err)
+                if getattr(err, "status_code", None) is None:
+                    return None  # no answer from Garmin: try again next poll
+                value = None
+            self._slow_cache[key] = (time.monotonic(), value)
+            return value
+
+        try:
+            day = date.fromisoformat(item.get("date") or "")
+        except ValueError:
+            return {}
+        plan_workouts = await _cached(
+            f"plan_workouts_{day}", self.get_training_plan_workouts, day
+        )
+        match = _match_plan_workout(item, plan_workouts or [])
+        fields = {
+            key: match[key]
+            for key in (
+                "workoutUuid",
+                "estimatedDurationInSecs",
+                "estimatedDistanceInMeters",
+            )
+            if match.get(key) is not None
+        }
+        uuid = match.get("workoutUuid")
+        if isinstance(uuid, str) and _UUID_PATTERN.fullmatch(uuid):
+            detail = await _cached(
+                f"plan_workout_{uuid}", self.get_adaptive_workout, uuid
+            )
+            if detail:
+                fields.update(_workout_detail_fields(detail))
+        if not fields.get("workoutSteps"):
+            fields.pop("workoutSteps", None)
+        return fields
+
     async def get_scheduled_workouts(self, year: int, month: int) -> dict[str, Any]:
         """Get the training calendar for a given year and month (1-12).
 
@@ -2623,6 +2754,8 @@ class GarminClient:
         self,
         url: str,
         json_data: dict[str, Any] | None = None,
+        *,
+        log_failure: bool = True,
     ) -> dict[str, Any]:
         """Make authenticated POST request."""
         if not self._auth.is_authenticated:
@@ -2657,7 +2790,8 @@ class GarminClient:
             response = await _do_post(headers)
 
         if response.status_code not in (200, 201, 204):
-            _LOGGER.error("POST failed %s", response.status_code)
+            if log_failure:
+                _LOGGER.error("POST failed %s", response.status_code)
             raise GarminAPIError(
                 f"POST failed: {response.status_code}", response.status_code
             )
@@ -4082,7 +4216,7 @@ class GarminClient:
         next_workout = scheduled_workouts[0] if scheduled_workouts else {}
         # Steps and targets for today's and the next session only, on copies
         # so scheduledWorkouts stays light. Adaptive/Coach items carry no
-        # workoutId and are left as they are.
+        # workoutId; theirs come from the training plan.
         today_workout, next_workout = dict(today_workout), dict(next_workout)
         for workout in (today_workout, next_workout):
             workout_id = workout.get("workoutId")
@@ -4091,6 +4225,8 @@ class GarminClient:
                 or not isinstance(workout_id, int)
                 or workout_id <= 0
             ):
+                if workout:
+                    workout.update(await self._plan_workout_fields(workout))
                 continue
             detail = await self._cached_safe_call(
                 f"workout_{workout_id}", self.get_workout, workout_id

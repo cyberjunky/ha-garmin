@@ -136,7 +136,7 @@ Optimized methods that group related API calls for Home Assistant coordinators:
 | ------ | --------- | ------------- |
 | `fetch_core_data(latest_heart_rate=False, body_battery_timeline=False)` | 3+ | Steps, distance, calories, HR, stress, sleep, skin temperature change, body battery, SPO2; with `latest_heart_rate=True` also the latest heart rate sample (re-fetched only after a new watch sync), and with `body_battery_timeline=True` the day's Body Battery samples as `bodyBatteryTimeline` (same) |
 | `fetch_body_data()` | 3 | Weight, BMI, body fat, hydration, fitness age |
-| `fetch_activity_data()` | 7+ | Activities, workouts, HR zones, polylines, training calendar (scheduled workouts, with steps and targets for today's and the next one), upcoming events and the plan goal event, and dog profiles (`dogs`) |
+| `fetch_activity_data()` | 7+ | Activities, workouts, HR zones, polylines, training calendar (scheduled workouts, with steps and targets for today's and the next one; also for training plan workouts, at most two extra calls an hour each), upcoming events and the plan goal event, and dog profiles (`dogs`) |
 | `fetch_training_data()` | 8+ | Training readiness, status, VO2 Max (running and cycling), heat/altitude acclimation, HRV, lactate, endurance/hill scores, power-to-weight |
 | `fetch_goals_data(lifetime_totals=True)` | 4–5 | Goals (active/future/history), badges, user level, lifetime totals (at most hourly; `lifetimeTotalsHidden` when the profile hides them, asked again next poll; skip with `lifetime_totals=False`) |
 | `fetch_gear_data(solar=True)` | 6+ | Gear items with usage totals and notes (gear v2, no per-item stats calls), device alarms, solar intensity (daily avg + gain; one call per device, skip with `solar=False`), devices, last sync, paired sensors |
@@ -163,6 +163,7 @@ Methods for logging data back to Garmin Connect, suitable for Home Assistant ser
 | `set_activity_dogs(activity_id, dog_ids)` | Set the exact dogs on an activity (empty list removes all); sends only the dog fields |
 | `add_dogs_to_activity(activity_id, dog_ids)` | Add dogs to an activity, keeping existing ones; returns the resulting IDs |
 | `remove_dogs_from_activity(activity_id, dog_ids)` | Remove dogs from an activity, keeping the others; returns the resulting IDs |
+| `import_course_gpx(gpx_data, course_name=None, activity_type_id=1, privacy="private")` | Import GPX bytes as a course (a track with at least two points, up to 10 MiB); returns the saved course |
 | `create_workout(workout)` | Create a workout from Garmin workout JSON; returns it with `workoutId` |
 | `update_workout(workout_id, workout)` | Replace a workout in place (keeps its id and schedules) |
 | `delete_workout(workout_id)` | Delete a workout from the library |
@@ -209,6 +210,10 @@ The method automatically fetches the correct meal slot ID and time for the day. 
 | `download_activity(activity_id, file_format)` | Download activity file (fit/original/tcx/gpx/kml/csv) |
 | `get_workouts()` | Workout library (created/saved workouts, not when scheduled) |
 | `get_workout(workout_id)` | One workout's full definition: segments, steps and targets |
+| `get_adaptive_workout(workout_uuid)` | One training plan workout's definition, by UUID (response shape not verified yet) |
+| `get_training_plan_workouts(date)` | The active training plans' workouts around a date, with UUID, estimated duration and distance (response shape not verified yet) |
+| `get_courses()` | Your courses |
+| `get_course(course_id)` | One course with its geometry |
 | `get_scheduled_workouts(year, month)` | Training calendar for a month: self-scheduled + Garmin Coach / adaptive-plan workouts |
 | `get_upcoming_events(days_forward, limit)` | Upcoming races and plan goal events, with projected/predicted race times |
 | `get_training_readiness()` | Training readiness score |
