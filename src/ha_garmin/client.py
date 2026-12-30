@@ -1581,6 +1581,8 @@ class GarminClient:
         # Apply CN domain + DI token URL routing
         _assert_safe_url(url)
         url = self._get_url(url)
+        private = "/course-service/" in url or url.endswith("/socialProfile")
+        label = "private endpoint" if private else url
         headers = self._auth.get_api_headers()
 
         async def _do_request() -> HttpResponse:
@@ -1607,14 +1609,14 @@ class GarminClient:
                         f"Request failed after refresh: {response.status_code}",
                         response.status_code,
                     )
-                return self._read_json(response, url)
+                return self._read_json(response, label)
 
             elif response.status_code == 204:
-                _LOGGER.debug("API %s returned 204 No Content", url)
+                _LOGGER.debug("API %s returned 204 No Content", label)
                 return {}
 
             elif response.status_code == 404:
-                _LOGGER.debug("API %s returned 404", url)
+                _LOGGER.debug("API %s returned 404", label)
                 return {}
 
             elif response.status_code == 429:
@@ -1622,7 +1624,7 @@ class GarminClient:
                     delay = RETRY_DELAYS[_retry_count]
                     _LOGGER.warning(
                         "Rate limited (429) on %s, retry in %ds (%d/%d)",
-                        url.split("/")[-1],
+                        label.split("/")[-1],
                         delay,
                         _retry_count + 1,
                         MAX_RETRIES,
@@ -1643,7 +1645,7 @@ class GarminClient:
                     _LOGGER.warning(
                         "Server error (%d) on %s, retry in %ds (%d/%d)",
                         response.status_code,
-                        url.split("/")[-1],
+                        label.split("/")[-1],
                         delay,
                         _retry_count + 1,
                         MAX_RETRIES,
@@ -1664,21 +1666,24 @@ class GarminClient:
             elif response.status_code not in ok_statuses:
                 _LOGGER.debug(
                     "API %s returned %d",
-                    url,
+                    label,
                     response.status_code,
                 )
                 raise GarminAPIError(
-                    f"Request to {url} failed: {response.status_code}",
+                    f"Request to {label} failed: {response.status_code}",
                     response.status_code,
                 )
 
-            result = self._read_json(response, url)
-            _LOGGER.debug("API response from %s: %s", url, str(result)[:5000])
+            result = self._read_json(response, label)
+            if not private:
+                _LOGGER.debug("API response from %s: %s", url, str(result)[:5000])
             return result
 
         except GarminConnectError:
             raise
         except ValueError as err:  # a 200 whose body isn't JSON
+            if private:
+                raise GarminAPIError("Invalid private API response") from None
             raise GarminAPIError(f"Invalid response from {url}: {err}") from err
 
     @staticmethod

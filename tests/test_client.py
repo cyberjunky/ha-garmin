@@ -4831,3 +4831,11 @@ class TestCourses:
         ):
             await client.import_course_gpx(self.GPX)
         post.assert_awaited_once()
+
+    async def test_course_read_does_not_log_route(self, caplog):
+        client = GarminClient(_make_auth())
+        course = {"courseId": 42, "courseName": "private route"}
+        caplog.set_level("DEBUG")
+        with patch.object(client._http, "request", return_value=_mock_response(course)):
+            assert await client.get_course(42) == course
+        assert "private route" not in caplog.text
