@@ -773,13 +773,16 @@ _UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12
 
 
 def _match_plan_workout(
-    item: dict[str, Any], plan_workouts: list[dict[str, Any]]
-) -> dict[str, Any]:
+    item: dict[str, Any], plan_workouts: list[dict[str, Any]], titles: set[Any]
+) -> tuple[dict[str, Any], bool]:
     """The plan workout behind a calendar item without a workoutId, else {}.
 
     The two share no ID, so this goes by date, then plan, then name. Names can
-    differ in language, so a single remaining workout matches without one. Any
-    doubt gives {}: no steps are better than another workout's steps.
+    differ in language, so a single remaining workout matches without one. But
+    not if the calendar uses its name as a title (titles): this item would then
+    have it too, so the plan is behind on a change. The second value tells so.
+
+    Any doubt gives {}: no steps are better than another workout's steps.
     """
     candidates = [
         w
@@ -798,8 +801,12 @@ def _match_plan_workout(
         ]
     named = [w for w in candidates if w.get("workoutName") == item.get("title")]
     if len(named) == 1:
-        return named[0]
-    return candidates[0] if len(candidates) == 1 else {}
+        return named[0], False
+    if len(candidates) != 1:
+        return {}, False
+    if candidates[0].get("workoutName") in titles:
+        return {}, True
+    return candidates[0], False
 
 
 def _latest_heart_rate_sample(data: dict[str, Any]) -> dict[str, Any]:
@@ -879,6 +886,12 @@ def _pick_goal_event(
 
 
 _SLOW_CACHE_SECONDS = 3600
+
+# Scheduled workouts this many days ahead (today included) get their steps.
+_WORKOUT_DETAIL_DAYS = 7
+
+# Ask again this soon while the training plan contradicts the calendar.
+_PLAN_MISMATCH_SECONDS = 600
 
 # Without these the log omits dailyNutritionGoals.
 _NUTRITION_LOG_PARAMS = {"includeGoals": "true", "includeNutrition": "true"}
@@ -1464,6 +1477,10 @@ class GarminClient:
         # Slow-changing data fetched at most once per _SLOW_CACHE_SECONDS:
         # key -> (monotonic fetch time, value).
         self._slow_cache: dict[str, tuple[float, Any]] = {}
+        # Training plan answers, and the calendar items they were read for.
+        self._plan_cache: dict[str, tuple[float, Any]] = {}
+        self._plan_items: list[Any] = []
+        self._plan_is_behind = False
         # Latest heart rate sample and the watch sync it was fetched after.
         self._latest_heart_rate: dict[str, Any] = {}
         self._latest_heart_rate_sync: Any = None
@@ -2175,56 +2192,105 @@ class GarminClient:
             if isinstance(workout, dict)
         ]
 
-    async def _plan_workout_fields(self, item: dict[str, Any]) -> dict[str, Any]:
-        """Duration, distance and steps for a scheduled item without a workoutId.
+    async def _plan_call(
+        self, key: str, func: Any, arg: Any, max_age: float = _SLOW_CACHE_SECONDS
+    ) -> Any:
+        """A cached training plan request; None when Garmin refuses it.
 
-        At most two calls an hour per workout, also when they fail: this is an
-        extra, so a refusal is only logged at debug level and changes nothing.
+        Refusals are cached too and only logged at debug level: plan details
+        are an extra, without them everything else stays as it is.
         """
-
-        async def _cached(key: str, func: Any, arg: Any) -> Any:
-            cached = self._slow_cache.get(key)
-            if cached and time.monotonic() - cached[0] < _SLOW_CACHE_SECONDS:
-                return cached[1]
-            try:
-                value = await func(arg)
-            except GarminAuthError:
-                raise
-            except GarminConnectError as err:
-                _LOGGER.debug("Training plan workout not available: %s", err)
-                if getattr(err, "status_code", None) is None:
-                    return None  # no answer from Garmin: try again next poll
-                value = None
-            self._slow_cache[key] = (time.monotonic(), value)
-            return value
-
+        cached = self._plan_cache.get(key)
+        if cached and time.monotonic() - cached[0] < max_age:
+            return cached[1]
         try:
-            day = date.fromisoformat(item.get("date") or "")
-        except ValueError:
-            return {}
-        plan_workouts = await _cached(
-            f"plan_workouts_{day}", self.get_training_plan_workouts, day
+            value = await func(arg)
+        except GarminAuthError:
+            raise
+        except GarminConnectError as err:
+            _LOGGER.debug("Training plan workout not available: %s", err)
+            if getattr(err, "status_code", None) is None:
+                return None  # no answer from Garmin: try again next poll
+            value = None
+        self._plan_cache[key] = (time.monotonic(), value)
+        return value
+
+    async def _add_plan_details(self, items: list[dict[str, Any]]) -> None:
+        """Add duration, distance and steps to scheduled items without a workoutId.
+
+        Garmin changes a plan along the way. The calendar shows that on every
+        poll, so plan answers are only reused while the calendar is the same.
+        """
+        plan_items = [(i.get("date"), i.get("id"), i.get("title")) for i in items]
+        if plan_items != self._plan_items:
+            self._plan_items = plan_items
+            self._plan_cache.clear()
+            self._plan_is_behind = False
+
+        max_age = (
+            _PLAN_MISMATCH_SECONDS if self._plan_is_behind else _SLOW_CACHE_SECONDS
         )
-        match = _match_plan_workout(item, plan_workouts or [])
-        fields = {
-            key: match[key]
+        plan_workouts: list[dict[str, Any]] = []
+        for day_str in dict.fromkeys(i.get("date") or "" for i in items):
+            # One answer can cover several days; don't ask again for those.
+            if any(str(w.get("scheduleDate"))[:10] == day_str for w in plan_workouts):
+                continue
+            try:
+                day = date.fromisoformat(day_str)
+            except ValueError:
+                continue
+            answer = await self._plan_call(
+                f"day_{day}", self.get_training_plan_workouts, day, max_age
+            )
+            plan_workouts += [w for w in answer or [] if w not in plan_workouts]
+
+        titles = {i.get("title") for i in items}
+        self._plan_is_behind = False
+        for item in items:
+            match, behind = _match_plan_workout(item, plan_workouts, titles)
+            self._plan_is_behind |= behind
             for key in (
                 "workoutUuid",
                 "estimatedDurationInSecs",
                 "estimatedDistanceInMeters",
-            )
-            if match.get(key) is not None
-        }
-        uuid = match.get("workoutUuid")
-        if isinstance(uuid, str) and _UUID_PATTERN.fullmatch(uuid):
-            detail = await _cached(
-                f"plan_workout_{uuid}", self.get_adaptive_workout, uuid
+            ):
+                if match.get(key) is not None:
+                    item[key] = match[key]
+            uuid = match.get("workoutUuid")
+            if not isinstance(uuid, str) or not _UUID_PATTERN.fullmatch(uuid):
+                continue
+            # With the estimates in the key: other ones mean a changed workout.
+            detail = await self._plan_call(
+                f"workout_{uuid}_{match.get('estimatedDurationInSecs')}"
+                f"_{match.get('estimatedDistanceInMeters')}",
+                self.get_adaptive_workout,
+                uuid,
             )
             if detail:
-                fields.update(_workout_detail_fields(detail))
-        if not fields.get("workoutSteps"):
-            fields.pop("workoutSteps", None)
-        return fields
+                fields = _workout_detail_fields(detail)
+                if not fields["workoutSteps"]:
+                    del fields["workoutSteps"]
+                item.update(fields)
+
+    async def _add_workout_details(self, items: list[dict[str, Any]]) -> None:
+        """Add estimates, steps and targets to scheduled workouts, in place."""
+        plan_items = []
+        for item in items:
+            workout_id = item.get("workoutId")
+            if (
+                isinstance(workout_id, bool)
+                or not isinstance(workout_id, int)
+                or workout_id <= 0
+            ):
+                # Adaptive/Coach items: theirs come from the training plan.
+                plan_items.append(item)
+                continue
+            detail = await self._cached_safe_call(
+                f"workout_{workout_id}", self.get_workout, workout_id
+            )
+            if detail:
+                item.update(_workout_detail_fields(detail))
+        await self._add_plan_details(plan_items)
 
     async def get_scheduled_workouts(self, year: int, month: int) -> dict[str, Any]:
         """Get the training calendar for a given year and month (1-12).
@@ -4210,30 +4276,19 @@ class GarminClient:
             ),
             key=lambda w: w.get("date") or "",
         )
-        today_workout = next(
-            (w for w in scheduled_workouts if w.get("date") == today_str), {}
+        details_until = (today + timedelta(days=_WORKOUT_DETAIL_DAYS)).isoformat()
+        # The next one gets its details however far away it is.
+        await self._add_workout_details(
+            [
+                w
+                for n, w in enumerate(scheduled_workouts)
+                if n == 0 or (w.get("date") or "") < details_until
+            ]
         )
-        next_workout = scheduled_workouts[0] if scheduled_workouts else {}
-        # Steps and targets for today's and the next session only, on copies
-        # so scheduledWorkouts stays light. Adaptive/Coach items carry no
-        # workoutId; theirs come from the training plan.
-        today_workout, next_workout = dict(today_workout), dict(next_workout)
-        for workout in (today_workout, next_workout):
-            workout_id = workout.get("workoutId")
-            if (
-                isinstance(workout_id, bool)
-                or not isinstance(workout_id, int)
-                or workout_id <= 0
-            ):
-                if workout:
-                    workout.update(await self._plan_workout_fields(workout))
-                continue
-            detail = await self._cached_safe_call(
-                f"workout_{workout_id}", self.get_workout, workout_id
-            )
-            if detail:
-                workout.update(_workout_detail_fields(detail))
-
+        today_workout = dict(
+            next((w for w in scheduled_workouts if w.get("date") == today_str), {})
+        )
+        next_workout = dict(scheduled_workouts[0]) if scheduled_workouts else {}
         # Goal event: the plan's own target race, else the primary event,
         # else the soonest race. atpPlanId (not the item's own trainingPlanId,
         # observed as a stale 0) is the plan id the events carry.
