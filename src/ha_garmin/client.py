@@ -890,6 +890,10 @@ _SLOW_CACHE_SECONDS = 3600
 # Scheduled workouts this many days ahead (today included) get their steps.
 _WORKOUT_DETAIL_DAYS = 7
 
+# All those details together get this long. Callers give up on a whole fetch after
+# a while (Home Assistant after 60 s); slow extras must not cost them the rest.
+_WORKOUT_DETAIL_SECONDS = 20
+
 # Ask again this soon while the training plan contradicts the calendar.
 _PLAN_MISMATCH_SECONDS = 600
 
@@ -2273,7 +2277,21 @@ class GarminClient:
                 item.update(fields)
 
     async def _add_workout_details(self, items: list[dict[str, Any]]) -> None:
-        """Add estimates, steps and targets to scheduled workouts, in place."""
+        """Add estimates, steps and targets to scheduled workouts, in place.
+
+        Soonest first. What doesn't fit in _WORKOUT_DETAIL_SECONDS is left out;
+        answers are cached, so the next poll continues from there.
+        """
+        # Not within the time limit: a refresh must not be cut off halfway.
+        await self._ensure_token_fresh()
+        try:
+            async with asyncio.timeout(_WORKOUT_DETAIL_SECONDS):
+                await self._fetch_workout_details(items)
+        except TimeoutError:
+            _LOGGER.debug("Workout details took too long, continuing without the rest")
+
+    async def _fetch_workout_details(self, items: list[dict[str, Any]]) -> None:
+        """The requests of _add_workout_details."""
         plan_items = []
         for item in items:
             workout_id = item.get("workoutId")
