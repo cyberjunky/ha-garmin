@@ -4606,6 +4606,61 @@ class TestBodyBatteryTimeline:
         )
         assert data["bodyBatteryTimeline"] == []
 
+    @staticmethod
+    def _samples(day, count=11):
+        start = datetime(day.year, day.month, day.day, 8, tzinfo=UTC)
+        return [
+            {"time": start + timedelta(minutes=3 * i), "value": i} for i in range(count)
+        ]
+
+    def _multi_day_client(self):
+        client = GarminClient(_make_auth(), timezone="UTC")
+        client.get_body_battery_timeline = AsyncMock(side_effect=self._samples)
+        return client
+
+    async def _poll(self, client, sync, days=3):
+        return await self._core(
+            client,
+            sync,
+            body_battery_timeline=True,
+            body_battery_timeline_days=days,
+        )
+
+    async def test_earlier_days_are_thinned_and_fetched_once(self):
+        client = self._multi_day_client()
+        data = await self._poll(client, "2026-04-12T06:00:00.0")
+        older, yesterday, today = (date(2026, 4, d) for d in (10, 11, 12))
+        thinned = [0, 5, 10]
+        assert data["bodyBatteryTimeline"] == (
+            [self._samples(older)[i] for i in thinned]
+            + [self._samples(yesterday)[i] for i in thinned]
+            + self._samples(today)
+        )
+        assert client.get_body_battery_timeline.await_count == 3
+        await self._poll(client, "2026-04-12T07:00:00.0")
+        # Only the current day is read again.
+        assert client.get_body_battery_timeline.await_count == 4
+        assert client.get_body_battery_timeline.await_args.args == (today,)
+
+    async def test_day_read_before_it_ended_is_read_again(self):
+        client = self._multi_day_client()
+        yesterday = date(2026, 4, 11)
+        for sync, reads in (("11T20", 1), ("11T20", 1), ("12T07", 2), ("12T08", 2)):
+            await self._poll(client, f"2026-04-{sync}:00:00.0", days=2)
+            calls = client.get_body_battery_timeline.await_args_list
+            assert sum(call.args == (yesterday,) for call in calls) == reads
+
+    async def test_failed_earlier_day_is_retried(self):
+        client = GarminClient(_make_auth(), timezone="UTC")
+        client.get_body_battery_timeline = AsyncMock(
+            side_effect=[self._SERIES, GarminAPIError("down", 500), self._SERIES]
+        )
+        sync = "2026-04-12T06:00:00.0"
+        data = await self._poll(client, sync, days=2)
+        assert data["bodyBatteryTimeline"] == self._SERIES
+        data = await self._poll(client, sync, days=2)
+        assert len(data["bodyBatteryTimeline"]) == 4
+
 
 class TestSetActivityName:
     async def test_sends_only_the_name(self):

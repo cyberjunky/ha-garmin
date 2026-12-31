@@ -1492,6 +1492,9 @@ class GarminClient:
         self._body_battery_timeline: list[dict[str, Any]] = []
         self._body_battery_timeline_day: date | None = None
         self._body_battery_timeline_sync: Any = None
+        # Earlier days of the timeline: day -> (thinned samples, sync they were
+        # read after, whether that sync came after the day had ended).
+        self._body_battery_past: dict[date, tuple[list[dict[str, Any]], Any, bool]] = {}
         # Per-activity lookups that only need one API call per new activity.
         self._summary_fields_cache = _PerActivityCache(
             self._EBIKE_FIELDS_EMPTY_RETRY_LIMIT
@@ -3881,6 +3884,7 @@ class GarminClient:
         *,
         latest_heart_rate: bool = False,
         body_battery_timeline: bool = False,
+        body_battery_timeline_days: int = 1,
     ) -> dict[str, Any]:
         """Fetch core data: summary, daily steps, sleep.
 
@@ -3892,9 +3896,16 @@ class GarminClient:
         (see get_body_battery_timeline), re-fetched only after a new watch sync
         or on a new day.
 
+        body_battery_timeline_days (default 1, target_date only) also puts that
+        many days minus one before target_date into bodyBatteryTimeline, thinned
+        to every 5th sample (about 15 minutes). Such a day is fetched once, and
+        again after a new sync only if it was read before a sync had covered its
+        end.
+
         API calls: get_user_summary, get_daily_steps, get_sleep_data (3 calls),
                    plus get_latest_heart_rate (1-2) and
-                   get_body_battery_timeline (1) per new sync if asked
+                   get_body_battery_timeline (1) per new sync if asked,
+                   plus one per earlier timeline day, normally only once
         """
         if target_date is None:
             target_date = self.today()
@@ -4129,9 +4140,14 @@ class GarminClient:
                 )
             )
         if body_battery_timeline:
-            data["bodyBatteryTimeline"] = await self._body_battery_timeline_since_sync(
-                target_date, summary_raw.get("lastSyncTimestampGMT")
+            last_sync = summary_raw.get("lastSyncTimestampGMT")
+            day_samples = await self._body_battery_timeline_since_sync(
+                target_date, last_sync
             )
+            earlier = await self._body_battery_earlier_days(
+                target_date, last_sync, body_battery_timeline_days
+            )
+            data["bodyBatteryTimeline"] = earlier + day_samples
         return _add_computed_fields(data)
 
     async def _body_battery_timeline_since_sync(
@@ -4152,6 +4168,50 @@ class GarminClient:
                 self._body_battery_timeline = series
                 self._body_battery_timeline_sync = last_sync
         return self._body_battery_timeline
+
+    # Earlier timeline days keep every 5th sample to keep the list small.
+    _BODY_BATTERY_PAST_STEP = 5
+
+    async def _body_battery_earlier_days(
+        self, day: date, last_sync: Any, days: int
+    ) -> list[dict[str, Any]]:
+        """Thinned samples of the ``days - 1`` days before ``day``, oldest first.
+
+        A day is read again after a new sync only while the sync it was read
+        after had not passed its end, so late watch uploads still show up. A
+        failed fetch is retried on the next poll.
+        """
+        wanted = [day - timedelta(days=age) for age in range(days - 1, 0, -1)]
+        self._body_battery_past = {
+            past: cached
+            for past, cached in self._body_battery_past.items()
+            if past in wanted
+        }
+        samples: list[dict[str, Any]] = []
+        for past in wanted:
+            cached = self._body_battery_past.get(past)
+            if cached is None or (not cached[2] and last_sync != cached[1]):
+                series = await self._safe_call(self.get_body_battery_timeline, past)
+                if series is not None:
+                    thinned = series[: -1 : self._BODY_BATTERY_PAST_STEP] + series[-1:]
+                    cached = (thinned, last_sync, self._synced_after(last_sync, past))
+                    self._body_battery_past[past] = cached
+            if cached is not None:
+                samples.extend(cached[0])
+        return samples
+
+    def _synced_after(self, last_sync: Any, day: date) -> bool:
+        """Whether a sync (GMT timestamp string) happened after ``day`` ended."""
+        if not isinstance(last_sync, str):
+            return False
+        try:
+            synced = datetime.fromisoformat(last_sync).replace(tzinfo=UTC)
+        except ValueError:
+            return False
+        day_end = datetime.combine(
+            day + timedelta(days=1), datetime.min.time(), tzinfo=self._local_tz()
+        )
+        return synced >= day_end
 
     async def _latest_heart_rate_since_sync(self, last_sync: Any) -> dict[str, Any]:
         """Latest heart rate, fetched again only when the watch has synced.
