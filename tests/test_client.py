@@ -3931,7 +3931,11 @@ class TestScheduledWorkoutSteps:
         assert [s["sportType"] for s in steps] == ["swimming", "cycling"]
 
     async def _fetch(self, client, items, workout):
-        get_workout = AsyncMock(return_value=workout)
+        get_workout = (
+            AsyncMock(side_effect=workout)
+            if callable(workout)
+            else AsyncMock(return_value=workout)
+        )
         with (
             patch.object(
                 client, "get_activities", new_callable=AsyncMock, return_value=[]
@@ -4149,6 +4153,39 @@ class TestScheduledWorkoutSteps:
     async def test_next_workout_gets_details_beyond_the_coming_week(self):
         client = GarminClient(_make_auth())
         assert await self._poll_plan(client, {9: "Base"}, {9: "Base"}) == [5220]
+
+    async def test_hanging_details_do_not_hold_up_the_rest(self):
+        """The first workout's details are kept, the other data still arrives."""
+        client = GarminClient(_make_auth())
+        items = [
+            {
+                "id": n,
+                "itemType": "workout",
+                "title": f"Run {n}",
+                "date": (client.today() + timedelta(days=n)).isoformat(),
+                "workoutId": n + 1,
+            }
+            for n in range(5)
+        ]
+        calls = []
+
+        async def _get_workout(workout_id):
+            calls.append(workout_id)
+            if workout_id > 1 and len(calls) < 3:
+                await asyncio.sleep(60)
+            return self._WORKOUT
+
+        def _with_steps(data):
+            return ["workoutSteps" in w for w in data["scheduledWorkouts"]]
+
+        with patch("ha_garmin.client._WORKOUT_DETAIL_SECONDS", 0.05):
+            data, _ = await self._fetch(client, items, _get_workout)
+            assert _with_steps(data) == [True, False, False, False, False]
+            assert "upcomingEvents" in data
+            # The next poll continues where this one stopped.
+            data, _ = await self._fetch(client, items, _get_workout)
+        assert _with_steps(data) == [True] * 5
+        assert calls == [1, 2, 2, 3, 4, 5]
 
     async def test_plan_name_decides_between_two_workouts(self):
         client = GarminClient(_make_auth())
