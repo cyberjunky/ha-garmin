@@ -136,7 +136,7 @@ Optimized methods that group related API calls for Home Assistant coordinators:
 | ------ | --------- | ------------- |
 | `fetch_core_data(latest_heart_rate=False, body_battery_timeline=False)` | 3+ | Steps, distance, calories, HR, stress, sleep, skin temperature change, body battery, SPO2; with `latest_heart_rate=True` also the latest heart rate sample (re-fetched only after a new watch sync), and with `body_battery_timeline=True` the day's Body Battery samples as `bodyBatteryTimeline` (same) |
 | `fetch_body_data()` | 3 | Weight, BMI, body fat, hydration, fitness age |
-| `fetch_activity_data()` | 7+ | Activities, workouts, HR zones, polylines, training calendar (scheduled workouts, with steps and targets for today's and the next one; also for training plan workouts, at most two extra calls an hour each), upcoming events and the plan goal event, and dog profiles (`dogs`) |
+| `fetch_activity_data()` | 7+ | Activities, workouts, HR zones, polylines, training calendar (scheduled workouts, with steps and targets for the coming 7 days and the next one, at most one call an hour per workout; training plan workouts also need the plan itself, at most hourly per day, and again when it changes), upcoming events and the plan goal event, and dog profiles (`dogs`) |
 | `fetch_training_data()` | 8+ | Training readiness, status, VO2 Max (running and cycling), heat/altitude acclimation, HRV, lactate, endurance/hill scores, power-to-weight |
 | `fetch_goals_data(lifetime_totals=True)` | 4–5 | Goals (active/future/history), badges, user level, lifetime totals (at most hourly; `lifetimeTotalsHidden` when the profile hides them, asked again next poll; skip with `lifetime_totals=False`) |
 | `fetch_gear_data(solar=True)` | 6+ | Gear items with usage totals and notes (gear v2, no per-item stats calls), device alarms, solar intensity (daily avg + gain; one call per device, skip with `solar=False`), devices, last sync, paired sensors |
@@ -210,8 +210,8 @@ The method automatically fetches the correct meal slot ID and time for the day. 
 | `download_activity(activity_id, file_format)` | Download activity file (fit/original/tcx/gpx/kml/csv) |
 | `get_workouts()` | Workout library (created/saved workouts, not when scheduled) |
 | `get_workout(workout_id)` | One workout's full definition: segments, steps and targets |
-| `get_adaptive_workout(workout_uuid)` | One training plan workout's definition, by UUID (response shape not verified yet) |
-| `get_training_plan_workouts(date)` | The active training plans' workouts around a date, with UUID, estimated duration and distance (response shape not verified yet) |
+| `get_adaptive_workout(workout_uuid)` | One training plan workout's definition, by UUID |
+| `get_training_plan_workouts(date)` | The active training plans' workouts around a date, with UUID, estimated duration and distance |
 | `get_courses()` | Your courses |
 | `get_course(course_id)` | One course with its geometry |
 | `get_scheduled_workouts(year, month)` | Training calendar for a month: self-scheduled + Garmin Coach / adaptive-plan workouts |

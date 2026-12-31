@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -252,6 +253,7 @@ class TestGarminClient:
         """
         auth = _make_auth()
         client = GarminClient(auth)
+        client.get_training_plan_workouts = AsyncMock(return_value=[])
 
         today = date.today()
         yesterday = (today - timedelta(days=1)).isoformat()
@@ -3966,8 +3968,7 @@ class TestScheduledWorkoutSteps:
         steps = data["todayScheduledWorkout"]["workoutSteps"]
         assert steps[0]["targetValueOne"] == 141.0
         assert data["nextScheduledWorkout"]["workoutSteps"] == steps
-        # The calendar list stays light.
-        assert "workoutSteps" not in data["scheduledWorkouts"][0]
+        assert data["scheduledWorkouts"][0]["workoutSteps"] == steps
         # Today's and next are the same workout: one call, then cached.
         get_workout.assert_awaited_once_with(1731319876)
         _, get_workout = await self._fetch(client, [item], self._WORKOUT)
@@ -4016,7 +4017,7 @@ class TestScheduledWorkoutSteps:
                 client, [self._plan_item(client)], self._WORKOUT
             )
         get_workout.assert_not_awaited()
-        assert "workoutSteps" not in data["scheduledWorkouts"][0]
+        assert data["scheduledWorkouts"] == [data["todayScheduledWorkout"]]
         assert data["nextScheduledWorkout"] == data["todayScheduledWorkout"]
         return data["todayScheduledWorkout"], post, get
 
@@ -4066,6 +4067,89 @@ class TestScheduledWorkoutSteps:
         assert "estimatedDurationInSecs" not in today
         get.assert_not_awaited()
 
+    async def _poll_plan(self, client, titles, plan):
+        """Poll with a calendar and a plan, each {days ahead: name}."""
+
+        def _day(ahead):
+            return (client.today() + timedelta(days=ahead)).isoformat()
+
+        def _uuid(name):
+            return f"0a1b2c3d-1111-2222-3333-{name.encode().hex():0>12.12}"
+
+        items = [
+            {**self._plan_item(client), "id": n, "title": title, "date": _day(n)}
+            for n, title in titles.items()
+        ]
+        workouts = [
+            self._plan_workout(
+                client,
+                scheduleDate=_day(n),
+                workoutName=name,
+                workoutUuid=_uuid(name),
+                estimatedDurationInSecs=self._DURATIONS[name],
+            )
+            for n, name in plan.items()
+        ]
+        self.schedule = AsyncMock(return_value=workouts)
+        self.detail = AsyncMock(return_value={})
+        with (
+            patch.object(client, "get_training_plan_workouts", self.schedule),
+            patch.object(client, "get_adaptive_workout", self.detail),
+        ):
+            data, _ = await self._fetch(client, items, self._WORKOUT)
+        self.today = data["todayScheduledWorkout"]
+        return [w.get("estimatedDurationInSecs") for w in data["scheduledWorkouts"]]
+
+    _DURATIONS = {"Base": 5220, "Recovery": 1920, "Sprint": 3300, "Long Run": 9000}
+
+    async def test_changed_plan_replaces_the_old_details(self):
+        """Garmin turned Base into Recovery: its details must follow at once."""
+        client = GarminClient(_make_auth())
+        assert await self._poll_plan(client, {0: "Base"}, {0: "Base"}) == [5220]
+        assert await self._poll_plan(client, {0: "Recovery"}, {0: "Recovery"}) == [1920]
+        assert self.today["title"] == "Recovery"
+        assert self.today["estimatedDurationInSecs"] == 1920
+
+    async def test_plan_that_lags_behind_the_calendar_gives_no_details(self):
+        client = GarminClient(_make_auth())
+        titles = {0: "Recovery", 1: "Sprint", 3: "Base"}
+        behind = {0: "Base", 1: "Sprint", 3: "Base"}
+        now = time.monotonic()
+        with patch("ha_garmin.client.time.monotonic") as clock:
+            clock.return_value = now
+            assert await self._poll_plan(client, titles, behind) == [None, 3300, 5220]
+            # Asked again after 10 minutes instead of an hour.
+            clock.return_value = now + 300
+            await self._poll_plan(client, titles, behind)
+            self.schedule.assert_not_awaited()
+            clock.return_value = now + 601
+            plan = {**behind, 0: "Recovery"}
+            assert await self._poll_plan(client, titles, plan) == [1920, 3300, 5220]
+            clock.return_value = now + 1300
+            await self._poll_plan(client, titles, plan)
+            self.schedule.assert_not_awaited()
+
+    async def test_translated_titles_still_match(self):
+        client = GarminClient(_make_auth())
+        titles = {0: "Herstel", 1: "Sprint", 2: "Lange duurloop"}
+        plan = {0: "Recovery", 1: "Sprint", 2: "Long Run"}
+        assert await self._poll_plan(client, titles, plan) == [1920, 3300, 9000]
+
+    async def test_coming_week_gets_details_with_one_plan_request(self):
+        client = GarminClient(_make_auth())
+        plan = {0: "Recovery", 1: "Sprint", 6: "Long Run", 7: "Base"}
+        durations = await self._poll_plan(client, plan, plan)
+        assert durations == [1920, 3300, 9000, None]
+        self.schedule.assert_awaited_once()
+        assert self.detail.await_count == 3
+        await self._poll_plan(client, plan, plan)
+        self.schedule.assert_not_awaited()
+        self.detail.assert_not_awaited()
+
+    async def test_next_workout_gets_details_beyond_the_coming_week(self):
+        client = GarminClient(_make_auth())
+        assert await self._poll_plan(client, {9: "Base"}, {9: "Base"}) == [5220]
+
     async def test_plan_name_decides_between_two_workouts(self):
         client = GarminClient(_make_auth())
         workouts = [
@@ -4104,8 +4188,7 @@ class TestScheduledWorkoutSteps:
                     client, [self._plan_item(client)], self._WORKOUT
                 )
         assert data["todayScheduledWorkout"]["title"] == "Drempel"
-        # Today's and next are the same item: one try each, on both polls.
-        assert post.await_count == 4
+        assert post.await_count == 2
 
     @pytest.mark.parametrize("bad", ["", "../x", "123", None, _UUID + "/x"])
     async def test_adaptive_workout_rejects_bad_uuid(self, bad):
